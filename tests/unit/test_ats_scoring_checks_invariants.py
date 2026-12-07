@@ -42,6 +42,44 @@ CERTIFICATIONS
 AWS Certified Cloud Practitioner
 """
 
+# Dedicated fixture for test_potential_score_is_none_when_the_resume_has_no_high_or_medium_issue
+# only -- it must differ from STRONG_RESUME_TEXT in exactly the two ways that fixture's reused
+# score expectations above forbid touching: the summary is a substantive 20+ words (clearing
+# check_content's generic-summary threshold) and "AWS" is both in the text and in the paired
+# extracted_skills list below (so check_skills has nothing left unlisted). Everything else
+# (contact details, experience/projects content, tech_stack) mirrors STRONG_RESUME_TEXT's own
+# already-clean inputs, which produce no high/medium issue in any other category. Verified by
+# running score_resume on this exact text/skills pairing: zero high or medium severity issues
+# (one low-severity "Skills section is thin" from the short SKILLS line is expected and honest,
+# not hidden) and potential_score is None.
+NO_HIGH_OR_MEDIUM_ISSUE_RESUME_TEXT = """G. Sharath Kumar
+sharathkumar@example.com | +91 9876543210
+linkedin.com/in/sharathkumar | github.com/sharathkumar
+
+SUMMARY
+Backend-focused software developer experienced in Python, SQL, and FastAPI, who builds
+scalable REST APIs, optimizes database queries, and improves response times for production
+systems serving real users.
+
+SKILLS
+Python, SQL, Java, Git, Docker, REST API, AWS
+
+EXPERIENCE
+Software Development Intern
+- Developed REST APIs using Python and FastAPI, serving 10,000+ daily requests
+- Reduced average response time by 30% through query optimization
+
+PROJECTS
+Placement Prep App
+- Built a resume analyzer processing 500+ resumes using Python and PyMuPDF
+
+EDUCATION
+XYZ University
+
+CERTIFICATIONS
+AWS Certified Cloud Practitioner
+"""
+
 
 def _score() -> ScoringResult:
     return score_resume(
@@ -141,12 +179,17 @@ class TestThePotentialScoreFormulaIsUnchanged:
         assert result.potential_score == expected_potential
 
     def test_potential_score_is_none_when_the_resume_has_no_high_or_medium_issue(self):
-        # A resume engineered to have only low-severity issues (if any) must not receive a
-        # padded potential score. Reuse the existing clean fixture pattern.
+        # STRONG_RESUME_TEXT cannot be reused here: its 13-word summary always trips
+        # check_content's generic-summary rule (>= 20 words required) as a *high*-severity
+        # issue, and its raw text always mentions "AWS" (in CERTIFICATIONS) without "AWS"
+        # in the skills list, which check_skills flags as a *medium*-severity issue. Those
+        # two are exactly the signals the frozen-score tests above rely on, so a fixture
+        # that actually has no high/medium issue has to differ from STRONG_RESUME_TEXT in
+        # both the summary length and the skills list -- not just tweak inputs around it.
         clean = score_resume(
-            raw_text=STRONG_RESUME_TEXT,
+            raw_text=NO_HIGH_OR_MEDIUM_ISSUE_RESUME_TEXT,
             pdf_bytes=None,
-            extracted_skills=["Python", "SQL", "Java", "Git", "Docker", "FastAPI", "REST API"],
+            extracted_skills=["Python", "SQL", "Java", "Git", "Docker", "FastAPI", "REST API", "AWS"],
             extracted_education=[{"institution": "XYZ University"}],
             extracted_experience=[
                 {
@@ -164,9 +207,12 @@ class TestThePotentialScoreFormulaIsUnchanged:
             ],
             extracted_certifications=[{"name": "AWS Certified Cloud Practitioner"}],
         )
-        has_high_or_medium = any(i["severity"] in ("high", "medium") for i in clean.issues)
-        if not has_high_or_medium:
-            assert clean.potential_score is None
+        # Unconditional: this fixture is verified (see the module-level constant's
+        # docstring) to produce zero high/medium issues, so both assertions must always
+        # run and must both hold -- there is no branch under which the test can pass
+        # without having actually exercised the invariant.
+        assert not any(issue["severity"] in ("high", "medium") for issue in clean.issues)
+        assert clean.potential_score is None
 
 
 class TestCategoryWeightsSurfaceIsUnchanged:
