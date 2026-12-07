@@ -262,6 +262,57 @@ class Settings(BaseSettings):
     # hostile app registering the same scheme learns one boolean. See app/api/professional_presence.py.
     professional_presence_app_redirect: str = "aiplacementos://presence/callback"
 
+    # Phase R1 (resume reliability / resource bounds). A resume is PDF-only (app/api/resumes.py
+    # restricts Content-Type) and already capped at 10MB raw bytes -- none of that bounds how
+    # many pages PyMuPDF will open and lay out, or how much text a page can yield, and a crafted
+    # or merely huge PDF can be well under 10MB while containing hundreds of pages or a few pages
+    # of pathologically dense text.
+    #
+    # Real student resumes/CVs are overwhelmingly 1-2 pages, occasionally 3; this project's own
+    # README documents no existing resume page/length policy (grepped before picking a number --
+    # see README's "no per-user resume-count or total-storage quota" entry, which flags the count
+    # cap below as a known, deliberately-deferred gap, not this one). 12 pages is generous enough
+    # to cover an academic CV with publications or a multi-project portfolio while still rejecting
+    # anything that looks like abuse rather than a resume.
+    resume_max_pdf_pages: int = 12
+
+    # A dense real resume page runs a few thousand characters; 12 pages of that is still well
+    # under 50,000. This is deliberately a *document-wide* total, not a per-page cap, so it also
+    # catches a PDF that stays within resume_max_pdf_pages but packs pathological amounts of text
+    # onto a handful of pages.
+    resume_max_extracted_text_chars: int = 50_000
+
+    # The wall-clock budget given to ONE PDF parse, running in its own subprocess (see
+    # app/services/resume_parsing.py) -- a real resume parses in well under a second, so this is
+    # a ceiling for a pathological or malformed file, not a figure tuned against real timings.
+    # Deliberately enforced by killing a subprocess rather than cancelling an awaitable: a
+    # thread running synchronous PyMuPDF code cannot be interrupted from outside it, so a
+    # threaded/asyncio timeout would abandon the thread without stopping its CPU or memory use.
+    # app/ai/retry.py's AIOperationBudget hit the identical limitation on the AI path ("a thread
+    # that is never scheduled cannot raise one either") and could only bound the next call, not
+    # the current one -- a subprocess is the one thing in CPython that can actually be killed.
+    resume_parse_timeout_seconds: float = 30.0
+
+    # How many of those parser subprocesses may run at once, system-wide, in this process.
+    # Mirrors the reasoning already applied to the Postgres pool in app/database/session.py
+    # (explicit rather than left to an implicit default that happens to work): each subprocess
+    # is a full PyMuPDF/MuPDF process, so an unbounded number of concurrent uploads could fork
+    # the host's memory many times over. 4 is conservative relative to Starlette's default
+    # threadpool (up to 40 workers) -- most of those workers are never doing a PDF parse at any
+    # given instant -- while still letting a few uploads genuinely overlap.
+    resume_parse_max_concurrency: int = 4
+
+    # README's production-readiness log (item 17) names this exact gap explicitly: "no per-user
+    # resume-count... quota... flagged as a real gap but a bigger design decision (what's the
+    # right cap, does deleting free up quota)". No prior number exists to inherit. Picked from
+    # the product's own behaviour: uploads are already rate-limited to 10/hour
+    # (app/api/resumes.py), and the feature's point is letting a student keep several resume
+    # versions to compare ATS scores -- 20 is generous enough to never bind that legitimate use
+    # (it would take weeks of sustained uploads at the rate limit's ceiling to reach it) while
+    # still bounding unbounded long-term accumulation. Deleting a resume frees its slot (see
+    # app/models/resume_slot_claim.py).
+    resume_max_per_profile: int = 20
+
     @field_validator("database_url")
     @classmethod
     def _normalise_postgres_scheme(cls, value: str) -> str:

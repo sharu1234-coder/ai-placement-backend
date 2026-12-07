@@ -7,7 +7,13 @@ from app.ai.provider import AIGenerationError, AIProvider, get_ai_provider
 from app.ai.schemas.resume import ParsedResume, ResumeEducation, ResumeExperience
 from app.core.config import settings
 from app.main import app
-from tests.fixtures.pdf_helpers import make_empty_pdf, make_pdf_with_text
+from tests.fixtures.pdf_helpers import (
+    make_empty_pdf,
+    make_encrypted_pdf,
+    make_malformed_pdf,
+    make_pdf_with_pages,
+    make_pdf_with_text,
+)
 
 SAMPLE_PARSED_RESUME = ParsedResume(
     skills=["Python", "SQL"],
@@ -674,3 +680,183 @@ def test_a_reconfigured_destination_leaks_nothing_about_either_bucket(
 
     for leak in ("bucket-b", "s3.example.com", "local", "StorageIdentityMismatch", "uploads"):
         assert leak not in body, f"the response body names {leak!r}"
+
+
+# ==========================================================================================
+# Phase R1: resume reliability, resource bounds & upload safety
+# ==========================================================================================
+
+
+def test_upload_rejects_a_pdf_with_too_many_pages(client, auth_headers, use_fake_ai, monkeypatch):
+    monkeypatch.setattr(settings, "resume_max_pdf_pages", 3)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_pages(4), "application/pdf")},
+        headers=auth_headers,
+    )
+
+    assert resp.status_code == 422
+    assert "4" in resp.text and "3" in resp.text
+    # No Resume row survives a refused upload.
+    assert client.get("/resumes/me/latest", headers=auth_headers).json() is None
+
+
+def test_upload_accepts_a_pdf_at_exactly_the_page_limit(client, auth_headers, use_fake_ai, monkeypatch):
+    monkeypatch.setattr(settings, "resume_max_pdf_pages", 3)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_pages(3, text="Resume content here"), "application/pdf")},
+        headers=auth_headers,
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["parse_status"] == "completed"
+
+
+def test_upload_rejects_an_encrypted_pdf(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_encrypted_pdf(), "application/pdf")},
+        headers=auth_headers,
+    )
+
+    assert resp.status_code == 422
+    assert client.get("/resumes/me/latest", headers=auth_headers).json() is None
+
+
+def test_upload_rejects_a_malformed_pdf_without_leaking_detail(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_malformed_pdf(), "application/pdf")},
+        headers=auth_headers,
+    )
+
+    assert resp.status_code == 422
+    for leak in ("Traceback", ".py", "fitz", "MuPDF"):
+        assert leak not in resp.text, f"the response body names {leak!r}"
+
+
+def test_upload_refuses_once_the_profile_resume_cap_is_reached(
+    client, auth_headers, use_fake_ai, monkeypatch
+):
+    monkeypatch.setattr(settings, "resume_max_per_profile", 2)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    for i in range(2):
+        resp = client.post(
+            "/resumes",
+            files={"file": (f"resume{i}.pdf", make_pdf_with_text(f"Resume version {i}"), "application/pdf")},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 201
+
+    third = client.post(
+        "/resumes",
+        files={"file": ("resume2.pdf", make_pdf_with_text("Resume version 2"), "application/pdf")},
+        headers=auth_headers,
+    )
+    assert third.status_code == 409
+    assert "2" in third.text
+
+
+def test_a_second_students_uploads_are_not_blocked_by_the_firsts_cap(
+    client, auth_headers, use_fake_ai, monkeypatch
+):
+    monkeypatch.setattr(settings, "resume_max_per_profile", 1)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    first_student = auth_headers
+    client.post("/auth/signup", json={"email": "resume2@example.com", "password": "supersecret123"})
+    second_token = client.post(
+        "/auth/login", json={"email": "resume2@example.com", "password": "supersecret123"}
+    ).json()["access_token"]
+    second_student = {"Authorization": f"Bearer {second_token}"}
+
+    assert client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("Student one"), "application/pdf")},
+        headers=first_student,
+    ).status_code == 201
+    assert client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("Student one again"), "application/pdf")},
+        headers=first_student,
+    ).status_code == 409
+
+    # Student two has used none of their own allowance and is unaffected.
+    assert client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("Student two"), "application/pdf")},
+        headers=second_student,
+    ).status_code == 201
+
+
+def test_deleting_a_resume_frees_a_slot_for_another_upload(client, auth_headers, use_fake_ai, monkeypatch):
+    monkeypatch.setattr(settings, "resume_max_per_profile", 1)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    first = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("First version"), "application/pdf")},
+        headers=auth_headers,
+    )
+    assert first.status_code == 201
+    resume_id = first.json()["id"]
+
+    blocked = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("Second version"), "application/pdf")},
+        headers=auth_headers,
+    )
+    assert blocked.status_code == 409
+
+    assert client.delete(f"/resumes/{resume_id}", headers=auth_headers).status_code == 204
+
+    after_delete = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("Second version"), "application/pdf")},
+        headers=auth_headers,
+    )
+    assert after_delete.status_code == 201
+
+
+def test_a_replayed_upload_does_not_consume_a_second_slot(client, auth_headers, use_fake_ai, monkeypatch):
+    """The idempotency layer (app/services/idempotency.py), not the slot cap itself, is what
+    makes a retried upload free: a true replay (same Idempotency-Key, same bytes) never
+    re-enters process_resume_upload at all, so it never calls claim_resume_slot a second time."""
+    monkeypatch.setattr(settings, "resume_max_per_profile", 1)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+    pdf_bytes = make_pdf_with_text("Idempotent upload")
+
+    first = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", pdf_bytes, "application/pdf")},
+        headers={**auth_headers, "Idempotency-Key": "retry-test-key-001"},
+    )
+    assert first.status_code == 201
+    first_id = first.json()["id"]
+
+    replay = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", pdf_bytes, "application/pdf")},
+        headers={**auth_headers, "Idempotency-Key": "retry-test-key-001"},
+    )
+    assert replay.status_code == 201
+    assert replay.json()["id"] == first_id
+
+    # The cap (1) was never actually exceeded by the replay: a genuinely new upload is still
+    # refused, proving exactly one slot -- not zero, not two -- was ever spent.
+    second = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("A genuinely different resume"), "application/pdf")},
+        headers=auth_headers,
+    )
+    assert second.status_code == 409

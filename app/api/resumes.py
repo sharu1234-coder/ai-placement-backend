@@ -38,6 +38,7 @@ from app.services.resume_service import (
     process_resume_upload,
     read_uploaded_resume,
 )
+from app.services.resume_slots import ResumeLimitReached
 from app.storage.erasure import IMMEDIATE_ATTENTION_CODES, PROTECTED_ERROR_CODES
 from app.storage.identity import IDENTITY_FAILURES
 from app.storage.provider import StorageProvider, get_storage_provider
@@ -100,6 +101,11 @@ async def upload_resume(
             )
         except ResumeProcessingError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        except ResumeLimitReached as exc:
+            # 409: the request is fine on its own and would succeed for a profile with room --
+            # it conflicts with the current state of this profile's resume collection, the same
+            # category as the retention-hold 409 below on the delete path.
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
         except ResumeStorageUnconfirmed:
             # 500 rather than 422: the upload is fine and the student can do nothing about it.
             # Nothing was stored -- the destination is captured before the save precisely so

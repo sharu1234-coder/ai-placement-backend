@@ -3,13 +3,13 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-import fitz
 from sqlalchemy.orm import Session
 
 from app.ai.input_guard import render_prompt
 from app.ai.output_guard import leaking_field
 from app.ai.provider import AIGenerationError, AIProvider
 from app.ai.schemas.resume import ParsedResume
+from app.core.config import settings
 from app.models.job_search_profile import JobSearchProfile
 from app.models.placement_path import PlacementPath
 from app.models.resume import Resume
@@ -17,6 +17,13 @@ from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_ats_check import ResumeAtsCheck
 from app.schemas.resume import ResumeAnalysisRead, ResumeSummaryRead, ResumeUploadResponse
 from app.services.ai_boundary import outside_transaction
+from app.services.resume_parsing import ResumeParsingError, parse_pdf_bounded
+from app.services.resume_slots import (
+    claim_resume_slot,
+    finalize_resume_slot,
+    release_resume_slot,
+    release_slot_for_resume,
+)
 from app.storage.erasure import ERASURE_NOT_IMPLEMENTED
 from app.storage.identity import (
     IDENTITY_INCOMPLETE,
@@ -143,11 +150,19 @@ def confirm_destination(resume: Resume, storage: StorageProvider, *, action: str
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
+    """Parse a resume PDF, bounded by page count, extracted-text size and wall clock.
+
+    Delegates the actual parse to `resume_parsing.parse_pdf_bounded`, which runs it in an
+    isolated, killable subprocess -- see that module's docstring for why a thread-based
+    timeout would not actually stop an oversized or pathological parse. Every failure mode
+    it can raise is translated to `ResumeProcessingError` here, so every existing caller
+    (app/api/resumes.py maps this one exception to a 422) keeps working unchanged; the
+    richer exception types exist for this module's own tests, not for callers to branch on.
+    """
     try:
-        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
-            text = "\n".join(page.get_text() for page in doc)
-    except Exception as exc:
-        raise ResumeProcessingError(f"Could not read PDF: {exc}") from exc
+        text = parse_pdf_bounded(file_bytes)
+    except ResumeParsingError as exc:
+        raise ResumeProcessingError(str(exc)) from exc
 
     if not text.strip():
         raise ResumeProcessingError(
@@ -191,12 +206,22 @@ def process_resume_upload(
     ai_provider: AIProvider,
     storage: StorageProvider,
 ) -> ResumeUploadResponse:
-    raw_text = extract_text_from_pdf(file_bytes)
-    # Before the save, deliberately. If the provider cannot say where it writes, the honest
-    # outcome is that nothing is stored -- an object on disk that no row can be proved to point
-    # at is the orphan this stage exists to stop manufacturing.
-    destination = capture_destination(storage)
-    file_path = _save_upload(storage, profile_id, filename, file_bytes)
+    # Claimed before any parsing, storage I/O, or DB row: a profile already at its cap is
+    # refused for free, without paying for a parse that was always going to be thrown away.
+    # See app/services/resume_slots.py for why this is a slot claim and not a COUNT(*) check.
+    claim_id = claim_resume_slot(db, profile_id, max_resumes=settings.resume_max_per_profile)
+    try:
+        raw_text = extract_text_from_pdf(file_bytes)
+        # Before the save, deliberately. If the provider cannot say where it writes, the honest
+        # outcome is that nothing is stored -- an object on disk that no row can be proved to
+        # point at is the orphan this stage exists to stop manufacturing.
+        destination = capture_destination(storage)
+        file_path = _save_upload(storage, profile_id, filename, file_bytes)
+    except Exception:
+        # Nothing durable came of this attempt -- no Resume row exists yet on any of these
+        # paths -- so the slot it reserved must be handed back rather than burned on a failure.
+        release_resume_slot(db, claim_id)
+        raise
 
     resume = Resume(
         profile_id=profile_id,
@@ -222,6 +247,11 @@ def process_resume_upload(
     # A plain int, taken before the boundary below closes the session: the Resume object itself
     # does not survive it, and the id is the only thing needed to find the row again.
     resume_id = resume.id
+    # The slot is now spent on a real resume. From here on a failure (the AI parse failing,
+    # the profile being deleted mid-parse) still leaves this Resume row in place -- exactly
+    # the "preserve legitimate resume history" rule R1.4 was given -- so the slot stays spent
+    # too; only resume_service.delete_resume ever frees it again.
+    finalize_resume_slot(db, claim_id, resume_id)
 
     parse_failure: Optional[AIGenerationError] = None
     parsed: Optional[ParsedResume] = None
@@ -439,6 +469,11 @@ def delete_resume(db: Session, resume_id: int, profile_id: int, storage: Storage
 
     db.query(ResumeAnalysis).filter(ResumeAnalysis.resume_id == resume.id).delete()
     db.query(ResumeAtsCheck).filter(ResumeAtsCheck.resume_id == resume.id).delete()
+    # Frees the profile's R1.4 slot. Here, alongside the other FK clean-up, so it lands in the
+    # same commit as the Resume row's own deletion -- after the erasure above is proven, never
+    # before, matching this function's own "erase, then mutate" ordering: a failed erasure
+    # raises before any of this runs, so a resume whose file could not be deleted keeps its slot.
+    release_slot_for_resume(db, resume.id)
     db.query(PlacementPath).filter(PlacementPath.source_resume_id == resume.id).update(
         {PlacementPath.source_resume_id: None}
     )

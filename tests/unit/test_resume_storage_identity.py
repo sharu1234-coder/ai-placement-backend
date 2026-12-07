@@ -304,6 +304,14 @@ class TestTheFileIsStoredButTheDatabaseFails:
         at them, which is a storage-cost and privacy concern rather than a correctness one --
         no student can reach it and no row claims it. Closing it needs either a compensating
         delete on the failure path or a storage sweep, and both are their own change.
+
+        Phase R1.4 inserted one more commit before this one: claiming the profile's resume
+        slot (app/services/resume_slots.py) now commits before the PDF is even parsed. That
+        commit must be allowed to succeed here -- it is not the write this test is about, and
+        if it explodes too the request fails even earlier, before the object is ever written,
+        which would test a different (also real, also fine) gap than the one this class
+        documents. Only the *second* commit -- the Resume row's own insert, which runs after
+        the object is already on disk -- is made to fail, same as before R1.4 existed.
         """
         from pathlib import Path
 
@@ -317,7 +325,16 @@ class TestTheFileIsStoredButTheDatabaseFails:
         uploads = Path(settings.upload_dir)
 
         profile_id = make_profile(db)
-        monkeypatch.setattr(db, "commit", lambda: (_ for _ in ()).throw(RuntimeError("gone")))
+        real_commit = db.commit
+        commit_calls = {"count": 0}
+
+        def explode_after_the_slot_claim():
+            commit_calls["count"] += 1
+            if commit_calls["count"] == 1:
+                return real_commit()
+            raise RuntimeError("gone")
+
+        monkeypatch.setattr(db, "commit", explode_after_the_slot_claim)
 
         with pytest.raises(RuntimeError):
             upload(db, profile_id, local_storage)
