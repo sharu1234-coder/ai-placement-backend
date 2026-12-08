@@ -231,11 +231,23 @@ class TestDeletionReleasesCapacity:
 class TestConcurrency:
     def test_concurrent_uploads_racing_for_the_final_slot_never_exceed_the_cap(self, sessions):
         """Ten requests, one slot left. Exactly one must win; the other nine must be
-        refused -- never eleven claims, never zero."""
+        refused -- never eleven claims, never zero.
+
+        `profile_id` is captured as a plain int once, in this (the main) thread, right after
+        `make_profile` returns. Every worker below uses only that int, never the `profile` ORM
+        object itself: `profile` stays attached to `setup`'s session, and `setup.commit()` in
+        the loop above expires it (SQLAlchemy's default `expire_on_commit=True`), so a later
+        `profile.id` read -- from inside a worker thread, which is where the previous version
+        of this test read it -- reloads it by issuing a SELECT over `setup`'s own connection.
+        Ten threads doing that at once against one SQLite connection is a data race, not a
+        business-logic race, and it surfaced as `sqlite3.InterfaceError: bad parameter or other
+        API misuse` rather than as a wrong claim count. A plain int has no session to expire
+        from and nothing to refresh, so there is no query left for the threads to race on."""
         setup = sessions()
         profile = make_profile(setup)
+        profile_id = profile.id
         for _ in range(MAX_RESUMES - 1):
-            upload_one(setup, profile.id)
+            upload_one(setup, profile_id)
         # Exactly one slot remains.
 
         started = threading.Barrier(10, timeout=60)
@@ -244,10 +256,12 @@ class TestConcurrency:
             own = sessions()
             started.wait()
             try:
-                claim_id = claim_resume_slot(own, profile.id, max_resumes=MAX_RESUMES)
+                claim_id = claim_resume_slot(own, profile_id, max_resumes=MAX_RESUMES)
                 return ("claimed", claim_id)
             except ResumeLimitReached:
                 return ("refused", None)
+            finally:
+                own.close()
 
         with ThreadPoolExecutor(max_workers=10) as pool:
             results = [f.result(timeout=60) for f in [pool.submit(attempt) for _ in range(10)]]
@@ -258,23 +272,34 @@ class TestConcurrency:
         assert len(refused) == 9
 
         verify = sessions()
-        assert len(claims_for(verify, profile.id)) == MAX_RESUMES
+        assert len(claims_for(verify, profile_id)) == MAX_RESUMES
 
     def test_concurrent_uploads_well_under_the_cap_all_succeed(self, sessions):
         """The race itself must not manufacture spurious refusals for requests that would
-        have fit comfortably -- five concurrent attempts against a cap of 10 must all win."""
+        have fit comfortably -- five concurrent attempts against a cap of 10 must all win.
+
+        Same `profile_id`-as-plain-int discipline as the test above, for the same reason: this
+        test did not fail in CI, but it reads the same shared, expired-after-commit `profile`
+        ORM attribute from inside worker threads, which is exactly the pattern that failure
+        exposed -- CI simply never happened to schedule the threads such that two reloads
+        landed on the connection at once. A latent race that has not fired yet is still the
+        race to fix."""
         setup = sessions()
         profile = make_profile(setup)
+        profile_id = profile.id
         started = threading.Barrier(5, timeout=60)
 
         def attempt():
             own = sessions()
             started.wait()
-            return claim_resume_slot(own, profile.id, max_resumes=10)
+            try:
+                return claim_resume_slot(own, profile_id, max_resumes=10)
+            finally:
+                own.close()
 
         with ThreadPoolExecutor(max_workers=5) as pool:
             claim_ids = [f.result(timeout=60) for f in [pool.submit(attempt) for _ in range(5)]]
 
         assert len(set(claim_ids)) == 5
         verify = sessions()
-        assert len(claims_for(verify, profile.id)) == 5
+        assert len(claims_for(verify, profile_id)) == 5
