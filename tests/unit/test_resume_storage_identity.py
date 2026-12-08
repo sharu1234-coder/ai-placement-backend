@@ -270,16 +270,23 @@ class TestAProviderThatCannotSayWhereItWrites:
 
 
 class TestTheFileIsStoredButTheDatabaseFails:
-    """The pre-existing failure mode, now pinned.
+    """The pre-existing failure mode, now closed.
 
-    `process_resume_upload` writes the object and then inserts the row. If the insert fails the
-    bytes are already on disk, and there is no compensating delete -- the exception propagates
-    and the object is orphaned. Stage B.2 does not change that, and these tests say so rather
-    than implying otherwise: what they establish is the property that matters for this stage,
-    that the failure cannot produce a *row* without a destination. An orphaned object with no
-    row is recoverable by an operator sweeping storage; a row whose destination was never
-    recorded is the state that needs a human to guess, which is exactly what this stage stops
-    manufacturing.
+    `process_resume_upload` writes the object, then inserts the Resume row, then links the slot
+    claim it reserved to that row. `test_no_resume_row_survives_a_failed_commit` below predates
+    Phase R1.4 and still holds exactly as it did then: nothing durable survives a commit that
+    never lands.
+
+    What no longer holds is `test_the_object_is_orphaned_and_that_is_the_known_gap`, which used
+    to live here and documented -- deliberately, not as a bug report -- that a commit failure
+    after the object was saved left it on disk with nothing pointing at it. The PR #21
+    remediation closed that: `mark_slot_pending_upload` durably records the storage key the
+    moment the object is saved, before the Resume row is even built, and any failure from that
+    point on is caught by `resume_service._cleanup_after_storage_failure`, which erases the
+    object through the same `storage.erase()` contract this module's own delete tests rely on.
+    The full set of injected failures and what survives each one now lives in
+    tests/unit/test_resume_upload_atomicity.py, which is where that gap's replacement belongs --
+    this class keeps only the one test that was never about the gap in the first place.
     """
 
     def test_no_resume_row_survives_a_failed_commit(self, db, local_storage, monkeypatch):
@@ -296,54 +303,6 @@ class TestTheFileIsStoredButTheDatabaseFails:
         monkeypatch.undo()
         db.rollback()
         assert db.query(Resume).count() == 0
-
-    def test_the_object_is_orphaned_and_that_is_the_known_gap(
-        self, db, local_storage, monkeypatch
-    ):
-        """Documented, not asserted as desirable. The bytes are on disk with nothing pointing
-        at them, which is a storage-cost and privacy concern rather than a correctness one --
-        no student can reach it and no row claims it. Closing it needs either a compensating
-        delete on the failure path or a storage sweep, and both are their own change.
-
-        Phase R1.4 inserted one more commit before this one: claiming the profile's resume
-        slot (app/services/resume_slots.py) now commits before the PDF is even parsed. That
-        commit must be allowed to succeed here -- it is not the write this test is about, and
-        if it explodes too the request fails even earlier, before the object is ever written,
-        which would test a different (also real, also fine) gap than the one this class
-        documents. Only the *second* commit -- the Resume row's own insert, which runs after
-        the object is already on disk -- is made to fail, same as before R1.4 existed.
-        """
-        from pathlib import Path
-
-        # Captured BEFORE `monkeypatch.undo()`, and that is the whole correctness of this test.
-        # `local_storage` points `settings.upload_dir` at a throwaway directory using the same
-        # function-scoped `monkeypatch` this test requests, so `undo()` restores the real
-        # configured directory as well as `db.commit`. Reading `settings.upload_dir` after the
-        # undo therefore inspects the developer's actual uploads folder: on a machine with
-        # leftover files there this passed while looking at nothing it had written, and on a
-        # clean checkout it failed. Neither outcome said anything about the orphan.
-        uploads = Path(settings.upload_dir)
-
-        profile_id = make_profile(db)
-        real_commit = db.commit
-        commit_calls = {"count": 0}
-
-        def explode_after_the_slot_claim():
-            commit_calls["count"] += 1
-            if commit_calls["count"] == 1:
-                return real_commit()
-            raise RuntimeError("gone")
-
-        monkeypatch.setattr(db, "commit", explode_after_the_slot_claim)
-
-        with pytest.raises(RuntimeError):
-            upload(db, profile_id, local_storage)
-
-        monkeypatch.undo()
-        db.rollback()
-        written = list(uploads.rglob("*.pdf"))
-        assert written, "the object really is left behind -- this is the gap, not a pass"
-        assert db.query(Resume).count() == 0, "with no row pointing at it"
 
 
 class TestEachUploadKeepsItsOwn:

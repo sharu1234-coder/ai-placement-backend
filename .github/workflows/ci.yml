@@ -208,6 +208,11 @@ jobs:
       # test_resume_slot_claims.py (Phase R1.4) joins this list for the same reason: it races
       # the same UNIQUE-constraint-based claim pattern as test_business_claim.py, and that
       # race's arbitration is exactly the thing SQLite cannot stand in for.
+      #
+      # test_resume_slot_overflow.py (PR #21 remediation, Finding A) joins for the same reason
+      # again: its concurrency test races uploads against a profile sitting above the resume
+      # cap, exercising the same arbitration this job exists to check rather than the
+      # SQLite-serialised stand-in.
       - name: Run API and claim-concurrency tests against PostgreSQL
         env:
           TEST_DATABASE_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/aiplacement_test
@@ -225,7 +230,8 @@ jobs:
           TEST_DATABASE_ALLOW_ADMIN_ROLE: "1"
         run: >-
           pytest -q tests/api tests/unit/test_business_claim.py
-          tests/unit/test_resume_slot_claims.py --junitxml=reports/junit-postgres.xml
+          tests/unit/test_resume_slot_claims.py tests/unit/test_resume_slot_overflow.py
+          --junitxml=reports/junit-postgres.xml
 
       # Both halves of the compatibility contract tests/unit/test_pg_client_args.py asserts: the
       # client that would take a backup, and the server it would be taken from. Recorded here

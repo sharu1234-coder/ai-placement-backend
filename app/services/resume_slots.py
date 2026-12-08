@@ -53,19 +53,54 @@ class ResumeLimitReached(Exception):
         self.max_resumes = max_resumes
 
 
+class ResumeSlotLinkError(Exception):
+    """A claim could not be linked to its Resume row: it was missing, deleted, or already
+    finalized by the time the link was attempted. See finalize_resume_slot_in_transaction."""
+
+
 def _utcnow() -> datetime.datetime:
     # Naive UTC, matching every other DateTime column in this schema (see idempotency.py's
     # own _utcnow for why an aware value would compare wrongly rather than loudly here).
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def _has_overflow_claim(db: Session, profile_id: int, *, max_resumes: int) -> bool:
+    """True if this profile holds a claim numbered above the current cap.
+
+    Only the 11e05e7b72ac backfill migration has ever created a claim with
+    `slot_number > max_resumes` -- this function's own loop below never tries a slot number
+    outside 1..max_resumes, and no other code path inserts a ResumeSlotClaim row at all. That
+    makes the population of overflow claims for any one profile monotonically non-increasing:
+    it can only shrink, one row at a time, as resumes are deleted, and nothing can ever add to
+    it. So there is no COUNT-then-INSERT-shaped race to guard against here the way
+    claim_resume_slot's own loop has to for ordinary slots -- whatever this query sees was
+    already true (an overflow claim that is about to be deleted by a concurrent request either
+    was already gone, in which case this sees none, or was not, in which case refusing is
+    exactly as correct as having refused a moment earlier would have been). Without this check,
+    a profile that already held more resumes than the cap when R1.4 shipped could delete any
+    one of its *low-numbered* resumes and upload again, because the ordinary loop below only
+    asks "is slot N free", never "does this profile hold more resumes than it is allowed to" --
+    see the Finding A writeup for the exact sequence.
+    """
+    return (
+        db.query(ResumeSlotClaim.id)
+        .filter(ResumeSlotClaim.profile_id == profile_id, ResumeSlotClaim.slot_number > max_resumes)
+        .first()
+        is not None
+    )
+
+
 def claim_resume_slot(db: Session, profile_id: int, *, max_resumes: int) -> int:
     """Reserve one of this profile's slots, or raise ResumeLimitReached. Returns a claim id.
 
-    The caller MUST eventually call exactly one of `finalize_resume_slot` (the resulting
-    Resume row was created) or `release_resume_slot` (it was not) -- see
-    resume_service.process_resume_upload for the one call site and its try/except.
+    The caller MUST eventually call exactly one of `finalize_resume_slot` /
+    `finalize_resume_slot_in_transaction` (the resulting Resume row was created) or
+    `release_resume_slot` (it was not) -- see resume_service.process_resume_upload for the one
+    call site and its try/except.
     """
+    if _has_overflow_claim(db, profile_id, max_resumes=max_resumes):
+        raise ResumeLimitReached(max_resumes)
+
     now = _utcnow()
     for slot_number in range(1, max_resumes + 1):
         claim = ResumeSlotClaim(
@@ -92,11 +127,68 @@ def claim_resume_slot(db: Session, profile_id: int, *, max_resumes: int) -> int:
     raise ResumeLimitReached(max_resumes)
 
 
-def finalize_resume_slot(db: Session, claim_id: int, resume_id: int) -> None:
-    """Link a successfully created Resume row to the slot that was claimed for it."""
+def mark_slot_pending_upload(db: Session, claim_id: int, storage_key: str) -> None:
+    """Record, durably and on its own, that an object now exists in storage for this claim.
+
+    Called the moment `storage.save()` returns, before the Resume row for it is even built --
+    see process_resume_upload. From this commit onward, the claim is the only record of that
+    object until `finalize_resume_slot_in_transaction` links it to a real Resume row; if the
+    process dies or the database rejects that later step, this row -- `resume_id` still NULL,
+    `pending_storage_key` naming exactly the object that needs attention -- is what lets the
+    failure handler (resume_service._cleanup_after_storage_failure) find and erase it instead
+    of leaving it as a silent orphan.
+
+    Committed by itself, deliberately: this must be durable *before* the Resume row is built,
+    not bundled with it, or a failure in the Resume insert would roll this back too and the
+    claim would go back to naming nothing, which is the exact state that let an object be
+    written with no durable trail at all.
+    """
     db.execute(
-        update(ResumeSlotClaim).where(ResumeSlotClaim.id == claim_id).values(resume_id=resume_id)
+        update(ResumeSlotClaim)
+        .where(ResumeSlotClaim.id == claim_id, ResumeSlotClaim.resume_id.is_(None))
+        .values(pending_storage_key=storage_key)
     )
+    db.commit()
+
+
+def finalize_resume_slot_in_transaction(db: Session, claim_id: int, resume_id: int) -> None:
+    """Link a successfully created Resume row to the slot claimed for it -- update only, no
+    commit, so the caller can land this in the same transaction as the Resume row's own insert.
+
+    That atomicity is the whole fix for Finding B's second failure window: before this, the
+    Resume insert and this update were committed separately, and a crash or a database failure
+    between the two left a real Resume row whose claim never got linked -- permanently costing
+    the profile a slot, since `release_slot_for_resume` looks a claim up *by* resume_id and
+    would never find it. Folding both into one `db.commit()` (see process_resume_upload) means
+    either both land or neither does; there is no longer a window between them for anything to
+    land in.
+
+    The `resume_id.is_(None)` filter is not defensive dead code: it is what makes the rowcount
+    check below mean something. Exactly one row should ever match -- the claim this resume_id's
+    own upload reserved, still unfinalized -- and raising when it does not catches a claim that
+    was deleted, already finalized, or never existed, rather than silently proceeding to commit
+    a Resume row with no slot actually backing it.
+    """
+    result = db.execute(
+        update(ResumeSlotClaim)
+        .where(ResumeSlotClaim.id == claim_id, ResumeSlotClaim.resume_id.is_(None))
+        .values(resume_id=resume_id, pending_storage_key=None)
+    )
+    if result.rowcount != 1:
+        raise ResumeSlotLinkError(
+            f"Expected to finalize exactly one unfinalized claim (claim_id={claim_id}), "
+            f"matched {result.rowcount}"
+        )
+
+
+def finalize_resume_slot(db: Session, claim_id: int, resume_id: int) -> None:
+    """Link a successfully created Resume row to the slot that was claimed for it, and commit.
+
+    A standalone convenience over `finalize_resume_slot_in_transaction` for callers (tests, and
+    any future caller outside process_resume_upload's own atomic commit) that want claim and
+    commit as one step rather than folding the update into a larger transaction themselves.
+    """
+    finalize_resume_slot_in_transaction(db, claim_id, resume_id)
     db.commit()
 
 
@@ -110,6 +202,10 @@ def release_resume_slot(db: Session, claim_id: int) -> None:
     claim this function is ever called for should never have been finalized yet, but refusing
     to delete a finalized (real, in-use) claim is cheap insurance against calling this function
     at the wrong time.
+
+    Also the second half of resume_service._cleanup_after_storage_failure, called only once an
+    object's erasure has actually been verified -- the delete does not look at
+    `pending_storage_key` because by that point there is nothing left for it to name.
     """
     db.rollback()
     db.execute(
