@@ -55,6 +55,7 @@ from app.models.requirement import Requirement
 from app.models.resume import Resume
 from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_ats_check import ResumeAtsCheck
+from app.models.resume_slot_claim import ResumeSlotClaim
 from app.models.roadmap import Roadmap
 from app.models.roadmap_task import RoadmapTask
 from app.models.saved_job import SavedJob
@@ -127,6 +128,10 @@ def delete_account(db: Session, user: User, storage: StorageProvider) -> None:
             ResumeAnalysis.resume_id.in_(db.query(Resume.id).filter(Resume.profile_id == pid))
         ).delete(synchronize_session=False)
         db.query(ResumeAtsCheck).filter(ResumeAtsCheck.profile_id == pid).delete(synchronize_session=False)
+        # R1.4's occupancy cache (app/models/resume_slot_claim.py). Carries its own profile_id,
+        # so no subquery through Resume is needed, and it must go before Resume itself below --
+        # its resume_id FK is enforced, not nullable-by-convention-only.
+        db.query(ResumeSlotClaim).filter(ResumeSlotClaim.profile_id == pid).delete(synchronize_session=False)
         db.query(PlacementPathTopic).filter(
             PlacementPathTopic.path_id.in_(db.query(PlacementPath.id).filter(PlacementPath.profile_id == pid))
         ).delete(synchronize_session=False)

@@ -35,7 +35,7 @@ from app.services.jd_service import (
 )
 from app.services.matching_service import match_resume_to_job, read_match
 from app.services.profile_service import get_or_create_profile
-from app.services.resume_service import ResumeProcessingError, extract_text_from_pdf
+from app.services.resume_service import ResumeProcessingError
 from app.services.skill_matching import NoResumeAnalysisError
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,34 @@ _ALLOWED_JD_CONTENT_TYPES = {"application/pdf"}
 _MAX_JD_UPLOAD_BYTES = 5 * 1024 * 1024
 # Mirrors ParseJDRequest.raw_text's max_length so both entry points refuse at the same size.
 _MAX_JD_TEXT_LENGTH = 20_000
+
+
+def _extract_jd_pdf_text(file_bytes: bytes) -> str:
+    """Plain PyMuPDF extraction, with no page-count or text-size ceiling of its own.
+
+    This used to call app.services.resume_service.extract_text_from_pdf, back when that
+    function did the same unbounded fitz.open()-and-join it still does here. Phase R1 gave
+    that function resume-specific bounds (a resume is 1-3 pages; see
+    app/services/resume_parsing.py) enforced before the text-length check below ever runs --
+    sharing it now would mean a job description posting that runs a few pages longer than a
+    resume gets rejected by a resume-shaped page cap instead of by _MAX_JD_TEXT_LENGTH, the
+    limit this route has always actually enforced. Kept as its own small function instead of
+    reusing the Resume module so that choice is explicit rather than silently inherited.
+    """
+    import fitz
+
+    try:
+        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+            text = "\n".join(page.get_text() for page in doc)
+    except Exception as exc:
+        raise ResumeProcessingError(f"Could not read PDF: {exc}") from exc
+
+    if not text.strip():
+        raise ResumeProcessingError(
+            "No extractable text found in this PDF (it may be scanned/image-only)."
+        )
+
+    return text
 
 
 @router.get("", response_model=list[JobDescriptionListItem])
@@ -166,7 +194,7 @@ async def create_job_description_from_pdf(
         )
 
     try:
-        raw_text = await run_in_threadpool(extract_text_from_pdf, file_bytes)
+        raw_text = await run_in_threadpool(_extract_jd_pdf_text, file_bytes)
     except ResumeProcessingError as exc:
         # Covers both a PDF that will not open and one with no extractable text (a scan). The
         # message comes from the extractor and describes the file, never the internals.

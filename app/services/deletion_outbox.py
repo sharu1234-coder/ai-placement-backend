@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 from app.models.deletion_job import DeletionJob
 from app.models.deletion_request import DeletionRequest
 from app.models.resume import Resume
+from app.models.resume_slot_claim import ResumeSlotClaim
 from app.models.user import User
 from app.storage.identity import StorageIdentity, recorded_identity
 
@@ -72,9 +73,22 @@ def collect_storage_keys(
     wrong bucket is an idempotent success that would mark the job done and delete the last row
     holding the key.
 
-    `resumes.file_path` is the only profile-owned storage key in this schema today. When a
-    second kind of object appears it is added here, and the parity test in
-    tests/unit/test_deletion_outbox.py is what will notice if it is not.
+    `resumes.file_path` is not the only profile-owned storage key in this schema: a resume
+    upload in flight when this runs has already saved its object and committed that key onto
+    its `ResumeSlotClaim` row (`pending_storage_key`, set by
+    app.services.resume_slots.mark_slot_pending_upload before the Resume row for it even
+    exists -- see app/models/resume_slot_claim.py). `account_service.delete_account` deletes
+    every `ResumeSlotClaim` row for the profile as part of its own FK clean-up, in the same
+    transaction as this function's caller enqueues jobs in -- so a pending claim's key has to be
+    collected here too, or that delete would destroy the last pointer to an object this
+    function never saw. When a third kind of object appears it is added here, and the parity
+    test in tests/unit/test_deletion_outbox.py is what will notice if it is not.
+
+    A pending claim's key carries no recorded identity of its own (unlike a Resume's six
+    `storage_*` columns) -- it is passed through as `None`, exactly like a legacy resume that
+    predates identity capture, and the worker holds it for an operator rather than guessing. That
+    is deliberately the same conservative answer `enqueue` already gives a legacy key: safe, if
+    less convenient, and correct is what a race this narrow needs.
     """
     # The key and the six destination columns, and nothing else. Selecting whole `Resume`
     # entities here would load `raw_text` -- the entire extracted text of every resume the
@@ -100,6 +114,23 @@ def collect_storage_keys(
         if not key or key in seen:
             continue
         seen[key] = recorded_identity(row)
+
+    pending_keys = (
+        db.query(ResumeSlotClaim.pending_storage_key)
+        .filter(
+            ResumeSlotClaim.profile_id == profile_id,
+            ResumeSlotClaim.resume_id.is_(None),
+            ResumeSlotClaim.pending_storage_key.isnot(None),
+        )
+        .all()
+    )
+    for (key,) in pending_keys:
+        if not key or key in seen:
+            continue
+        # No identity to read: a claim's pending_storage_key never carries one. None here means
+        # exactly what it means for a legacy resume -- enqueue's current_provider fallback names
+        # the backend for an operator, and identity_refusal holds the job rather than guessing.
+        seen[key] = None
     return [(key_identity, key) for key, key_identity in seen.items()]
 
 

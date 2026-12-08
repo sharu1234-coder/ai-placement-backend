@@ -3,13 +3,13 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-import fitz
 from sqlalchemy.orm import Session
 
 from app.ai.input_guard import render_prompt
 from app.ai.output_guard import leaking_field
 from app.ai.provider import AIGenerationError, AIProvider
 from app.ai.schemas.resume import ParsedResume
+from app.core.config import settings
 from app.models.job_search_profile import JobSearchProfile
 from app.models.placement_path import PlacementPath
 from app.models.resume import Resume
@@ -17,6 +17,14 @@ from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_ats_check import ResumeAtsCheck
 from app.schemas.resume import ResumeAnalysisRead, ResumeSummaryRead, ResumeUploadResponse
 from app.services.ai_boundary import outside_transaction
+from app.services.resume_parsing import ResumeParsingError, parse_pdf_bounded
+from app.services.resume_slots import (
+    claim_resume_slot,
+    finalize_resume_slot_in_transaction,
+    mark_slot_pending_upload,
+    release_resume_slot,
+    release_slot_for_resume,
+)
 from app.storage.erasure import ERASURE_NOT_IMPLEMENTED
 from app.storage.identity import (
     IDENTITY_INCOMPLETE,
@@ -143,11 +151,19 @@ def confirm_destination(resume: Resume, storage: StorageProvider, *, action: str
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
+    """Parse a resume PDF, bounded by page count, extracted-text size and wall clock.
+
+    Delegates the actual parse to `resume_parsing.parse_pdf_bounded`, which runs it in an
+    isolated, killable subprocess -- see that module's docstring for why a thread-based
+    timeout would not actually stop an oversized or pathological parse. Every failure mode
+    it can raise is translated to `ResumeProcessingError` here, so every existing caller
+    (app/api/resumes.py maps this one exception to a 422) keeps working unchanged; the
+    richer exception types exist for this module's own tests, not for callers to branch on.
+    """
     try:
-        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
-            text = "\n".join(page.get_text() for page in doc)
-    except Exception as exc:
-        raise ResumeProcessingError(f"Could not read PDF: {exc}") from exc
+        text = parse_pdf_bounded(file_bytes)
+    except ResumeParsingError as exc:
+        raise ResumeProcessingError(str(exc)) from exc
 
     if not text.strip():
         raise ResumeProcessingError(
@@ -183,6 +199,31 @@ def to_analysis_read(analysis: ResumeAnalysis) -> ResumeAnalysisRead:
     )
 
 
+def _cleanup_after_storage_failure(
+    db: Session, storage: StorageProvider, claim_id: int, storage_key: str
+) -> None:
+    """An object was durably saved to storage, but the attempt to make a Resume row point at
+    it did not complete -- see process_resume_upload for the two places this can be reached
+    from (the Resume insert/flush, or the atomic commit that links the claim to it).
+
+    Erase the object and hand the slot back, but only ever in that order and only ever together:
+    `_erase_stored_file` raises `ResumeErasureFailed` rather than returning on anything short of
+    a verified erasure (same contract `delete_resume` relies on), so `release_resume_slot` below
+    is unreachable unless the object is actually gone. A claim whose erasure could not be
+    confirmed is deliberately left exactly as `mark_slot_pending_upload` committed it --
+    unfinalized, still naming `storage_key` -- so it stays visible for a retry or an operator
+    rather than being silently released while an object might still be sitting in storage with
+    nothing left pointing at it.
+
+    The rollback matters for the same reason `release_resume_slot`'s own does: whatever failed
+    (a flush, a commit) may have left the session's transaction aborted, and nothing here must
+    try to write through that until it is cleared.
+    """
+    db.rollback()
+    _erase_stored_file(storage, storage_key, log_ref=f"claim_id={claim_id} (failed upload cleanup)")
+    release_resume_slot(db, claim_id)
+
+
 def process_resume_upload(
     db: Session,
     profile_id: int,
@@ -191,37 +232,74 @@ def process_resume_upload(
     ai_provider: AIProvider,
     storage: StorageProvider,
 ) -> ResumeUploadResponse:
-    raw_text = extract_text_from_pdf(file_bytes)
-    # Before the save, deliberately. If the provider cannot say where it writes, the honest
-    # outcome is that nothing is stored -- an object on disk that no row can be proved to point
-    # at is the orphan this stage exists to stop manufacturing.
-    destination = capture_destination(storage)
-    file_path = _save_upload(storage, profile_id, filename, file_bytes)
+    # Claimed before any parsing, storage I/O, or DB row: a profile already at its cap is
+    # refused for free, without paying for a parse that was always going to be thrown away.
+    # See app/services/resume_slots.py for why this is a slot claim and not a COUNT(*) check.
+    claim_id = claim_resume_slot(db, profile_id, max_resumes=settings.resume_max_per_profile)
+    # Set the moment `_save_upload` returns -- see the `except` below, which branches on it.
+    # Still None means no object was ever written, so handing the slot back is a plain delete;
+    # once set, an object exists in storage that must be either linked to a Resume row or
+    # erased, never silently forgotten (see mark_slot_pending_upload and
+    # _cleanup_after_storage_failure).
+    storage_key: Optional[str] = None
+    try:
+        raw_text = extract_text_from_pdf(file_bytes)
+        # Before the save, deliberately. If the provider cannot say where it writes, the honest
+        # outcome is that nothing is stored -- an object on disk that no row can be proved to
+        # point at is the orphan this stage exists to stop manufacturing.
+        destination = capture_destination(storage)
+        storage_key = _save_upload(storage, profile_id, filename, file_bytes)
+        # Durable on its own, before the Resume row below is even built -- see that function's
+        # own docstring for why this cannot wait to be bundled with the insert that follows.
+        mark_slot_pending_upload(db, claim_id, storage_key)
 
-    resume = Resume(
-        profile_id=profile_id,
-        file_path=file_path,
-        original_filename=filename,
-        file_size_bytes=len(file_bytes),
-        raw_text=raw_text,
-        parse_status="processing",
-        # The destination, written in the same INSERT as the key it belongs to, so a resume
-        # cannot exist with a key whose destination was never recorded. The revision is also the
-        # "captured" marker that `recorded_identity` reads -- a `local` resume has no bucket
-        # either way, so without it there is no telling a pre-capture row from a post-capture
-        # one.
-        storage_provider=destination.provider,
-        storage_bucket=destination.bucket,
-        storage_endpoint=destination.endpoint,
-        storage_region=destination.region,
-        storage_expected_owner=destination.expected_owner,
-        storage_config_revision=destination.revision,
-    )
-    db.add(resume)
-    db.commit()
+        resume = Resume(
+            profile_id=profile_id,
+            file_path=storage_key,
+            original_filename=filename,
+            file_size_bytes=len(file_bytes),
+            raw_text=raw_text,
+            parse_status="processing",
+            # The destination, written in the same INSERT as the key it belongs to, so a resume
+            # cannot exist with a key whose destination was never recorded. The revision is also
+            # the "captured" marker that `recorded_identity` reads -- a `local` resume has no
+            # bucket either way, so without it there is no telling a pre-capture row from a
+            # post-capture one.
+            storage_provider=destination.provider,
+            storage_bucket=destination.bucket,
+            storage_endpoint=destination.endpoint,
+            storage_region=destination.region,
+            storage_expected_owner=destination.expected_owner,
+            storage_config_revision=destination.revision,
+        )
+        db.add(resume)
+        # Flush, not commit: this only needs resume.id assigned so the claim link below can
+        # name it. The INSERT stays open in the same transaction as that link.
+        db.flush()
+        # The claim link lands in the SAME commit as the Resume row's own insert, right below --
+        # the fix for Finding B's second failure window. Before this, the two were separate
+        # commits, and a crash or a database failure between them left a real Resume row whose
+        # claim was never linked, permanently costing the profile a slot.
+        finalize_resume_slot_in_transaction(db, claim_id, resume.id)
+        db.commit()
+    except Exception:
+        if storage_key is None:
+            # Nothing was ever written to storage -- parsing, destination capture, or the save
+            # call itself failed. The claim never recorded a pending upload, so handing it back
+            # is a plain delete.
+            release_resume_slot(db, claim_id)
+        else:
+            # An object exists in storage that no committed Resume row references. Must be
+            # erased, and proven erased, before the slot it occupied can be handed back.
+            _cleanup_after_storage_failure(db, storage, claim_id, storage_key)
+        raise
     # A plain int, taken before the boundary below closes the session: the Resume object itself
     # does not survive it, and the id is the only thing needed to find the row again.
     resume_id = resume.id
+    # The slot is now spent on a real resume. From here on a failure (the AI parse failing,
+    # the profile being deleted mid-parse) still leaves this Resume row in place -- exactly
+    # the "preserve legitimate resume history" rule R1.4 was given -- so the slot stays spent
+    # too; only resume_service.delete_resume ever frees it again.
 
     parse_failure: Optional[AIGenerationError] = None
     parsed: Optional[ParsedResume] = None
@@ -435,10 +513,15 @@ def delete_resume(db: Session, resume_id: int, profile_id: int, storage: Storage
         # against the live provider, which closes the window between a deletion request and the
         # worker running, but a resume's file was written long before either.
         confirm_destination(resume, storage, action="delete")
-        _erase_stored_file(storage, resume.file_path, resume_id=resume.id)
+        _erase_stored_file(storage, resume.file_path, log_ref=f"resume_id={resume.id}")
 
     db.query(ResumeAnalysis).filter(ResumeAnalysis.resume_id == resume.id).delete()
     db.query(ResumeAtsCheck).filter(ResumeAtsCheck.resume_id == resume.id).delete()
+    # Frees the profile's R1.4 slot. Here, alongside the other FK clean-up, so it lands in the
+    # same commit as the Resume row's own deletion -- after the erasure above is proven, never
+    # before, matching this function's own "erase, then mutate" ordering: a failed erasure
+    # raises before any of this runs, so a resume whose file could not be deleted keeps its slot.
+    release_slot_for_resume(db, resume.id)
     db.query(PlacementPath).filter(PlacementPath.source_resume_id == resume.id).update(
         {PlacementPath.source_resume_id: None}
     )
@@ -455,8 +538,13 @@ def delete_resume(db: Session, resume_id: int, profile_id: int, storage: Storage
     return True
 
 
-def _erase_stored_file(storage: StorageProvider, key: str, *, resume_id: int) -> None:
-    """Permanently erase one stored resume file, or raise without having changed anything.
+def _erase_stored_file(storage: StorageProvider, key: str, *, log_ref: str) -> None:
+    """Permanently erase one stored file, or raise without having changed anything.
+
+    `log_ref` identifies what is being erased for the log lines below only -- `resume_id=5` from
+    `delete_resume`, or `claim_id=12 (failed upload cleanup)` from
+    `_cleanup_after_storage_failure`, which has no Resume row to name because the whole point of
+    that path is that one was never durably created. Never the key or anything derived from it.
 
     Returns only on an `ErasureOutcome`, which the provider returns only after verifying that
     no version and no delete marker of the key remains. There is no partial success and no
@@ -473,20 +561,23 @@ def _erase_stored_file(storage: StorageProvider, key: str, *, resume_id: int) ->
     read and acted on in the same breath, so there is no window to guard". That was wrong about
     where the window is. The object was written at upload time, so the gap to guard runs from
     then to now, not from this line to the next -- which is what `confirm_destination` compares,
-    at the one call site in `delete_resume` that knows which resume is being deleted. A
-    provider that cannot state its destination is still refused, now as
-    `IDENTITY_UNDETERMINABLE` rather than under a code of this module's own.
+    at the one call site in `delete_resume` that knows which resume is being deleted.
+    `_cleanup_after_storage_failure`'s own call site needs no equivalent check: the object was
+    written moments earlier in the same request, by the same provider instance that is about to
+    erase it, so there is no gap for configuration to have drifted across. A provider that
+    cannot state its destination is still refused, now as `IDENTITY_UNDETERMINABLE` rather than
+    under a code of this module's own.
 
-    Nothing in here logs the key. `resumes.file_path` is a user-scoped path, so the resume id
-    and the erasure code carry the diagnosis instead, which is the same rule Stage A set for
-    the worker's logs.
+    Nothing in here logs the key. `resumes.file_path` (and a claim's `pending_storage_key`) are
+    user-scoped paths, so `log_ref` and the erasure code carry the diagnosis instead, which is
+    the same rule Stage A set for the worker's logs.
     """
     eraser = getattr(storage, "erase", None)
     if not callable(eraser):
         logger.error(
-            "Storage provider %s has no version-aware erasure, so resume_id=%s was not deleted",
+            "Storage provider %s has no version-aware erasure, so %s was not deleted",
             type(storage).__name__,
-            resume_id,
+            log_ref,
         )
         raise ResumeErasureFailed(
             f"Storage provider {type(storage).__name__} cannot prove an object has been erased",
@@ -498,17 +589,17 @@ def _erase_stored_file(storage: StorageProvider, key: str, *, resume_id: int) ->
     except StorageError as exc:
         # The code, not the message: the message can name a bucket, the code never does.
         logger.warning(
-            "Could not erase the file for resume_id=%s (%s); the resume was left in place",
-            resume_id,
+            "Could not erase the file for %s (%s); it was left in place",
+            log_ref,
             exc.code or type(exc).__name__,
         )
         raise ResumeErasureFailed(
-            f"The stored file for resume {resume_id} could not be erased", code=exc.code
+            f"The stored file for {log_ref} could not be erased", code=exc.code
         ) from exc
 
     logger.info(
-        "Erased the file for resume_id=%s (versioning=%s versions=%s markers=%s verified_by=%s)",
-        resume_id,
+        "Erased the file for %s (versioning=%s versions=%s markers=%s verified_by=%s)",
+        log_ref,
         outcome.versioning,
         outcome.versions_deleted,
         outcome.markers_deleted,

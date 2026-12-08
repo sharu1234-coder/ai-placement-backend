@@ -68,6 +68,7 @@ from app.models.requirement import Requirement  # noqa: F401
 from app.models.resume import Resume  # noqa: F401
 from app.models.resume_analysis import ResumeAnalysis  # noqa: F401
 from app.models.resume_ats_check import ResumeAtsCheck  # noqa: F401
+from app.models.resume_slot_claim import ResumeSlotClaim  # noqa: F401
 from app.models.roadmap import Roadmap  # noqa: F401
 from app.models.roadmap_task import RoadmapTask  # noqa: F401
 from app.models.saved_job import SavedJob  # noqa: F401

@@ -4,6 +4,8 @@ from typing import List, Optional
 
 import fitz
 
+from app.core.config import settings
+
 logger = logging.getLogger(__name__)
 
 _SMALL_TEXT_THRESHOLD_PT = 8.0
@@ -35,6 +37,22 @@ def extract_layout_signals(pdf_bytes: bytes) -> Optional[LayoutSignals]:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
         logger.warning("Could not reopen stored PDF for layout analysis: %s", exc)
+        return None
+
+    # This re-reads a resume's *already stored* PDF, so a resume uploaded after Phase R1 can
+    # never get here with more pages than resume_max_pdf_pages -- app/services/resume_parsing.py
+    # already refused it at upload time. A resume uploaded before that check existed can,
+    # though, and this is the one other place a PDF's pages get opened and iterated -- so the
+    # same ceiling applies here too, not just on the upload path it was first added for.
+    # Degrading to None (this function's existing documented contract on any failure) rather
+    # than raising: an ATS check on a legacy oversized resume still proceeds on text-only checks.
+    if doc.page_count > settings.resume_max_pdf_pages:
+        logger.warning(
+            "Stored PDF has %d pages (> %d); skipping layout analysis",
+            doc.page_count,
+            settings.resume_max_pdf_pages,
+        )
+        doc.close()
         return None
 
     try:
