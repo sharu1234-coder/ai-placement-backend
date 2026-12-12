@@ -17,6 +17,7 @@ from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_ats_check import ResumeAtsCheck
 from app.schemas.resume import ResumeAnalysisRead, ResumeSummaryRead, ResumeUploadResponse
 from app.services.ai_boundary import outside_transaction
+from app.services.resume_docx_parsing import ResumeDocxParsingError, parse_docx_bounded
 from app.services.resume_parsing import ResumeParsingError, parse_pdf_bounded
 from app.services.resume_slots import (
     claim_resume_slot,
@@ -173,13 +174,43 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
     return text
 
 
+def extract_text_from_docx(file_bytes: bytes) -> str:
+    """Parse a resume DOCX, bounded the same way extract_text_from_pdf's PDF path is: page/
+    entry/size/structure bounds and a killable subprocess, delegated to
+    resume_docx_parsing.parse_docx_bounded -- see that module for why a DOCX (a ZIP of XML)
+    needs its own, differently-shaped set of bounds rather than reusing the PDF ones.
+    """
+    try:
+        text = parse_docx_bounded(file_bytes)
+    except ResumeDocxParsingError as exc:
+        raise ResumeProcessingError(str(exc)) from exc
+
+    if not text.strip():
+        raise ResumeProcessingError(
+            "No extractable text found in this DOCX (it may be image-only; OCR is not supported)."
+        )
+
+    return text
+
+
+#: Maps the format the API layer determined from the upload's actual bytes (never from the
+#: client-supplied filename or Content-Type) to the extractor that knows how to read it, and
+#: to the suffix _save_upload falls back to when the filename carries none of its own.
+_EXTRACTORS = {
+    "pdf": (extract_text_from_pdf, ".pdf"),
+    "docx": (extract_text_from_docx, ".docx"),
+}
+
+
 def _build_prompt(raw_text: str) -> str:
     template = _PROMPT_PATH.read_text(encoding="utf-8")
     return render_prompt(template, resume_text=raw_text)
 
 
-def _save_upload(storage: StorageProvider, profile_id: int, filename: str, file_bytes: bytes) -> str:
-    suffix = Path(filename).suffix or ".pdf"
+def _save_upload(
+    storage: StorageProvider, profile_id: int, filename: str, file_bytes: bytes, *, default_suffix: str
+) -> str:
+    suffix = Path(filename).suffix or default_suffix
     key = f"resumes/{profile_id}_{uuid.uuid4().hex}{suffix}"
     return storage.save(key, file_bytes)
 
@@ -231,6 +262,8 @@ def process_resume_upload(
     file_bytes: bytes,
     ai_provider: AIProvider,
     storage: StorageProvider,
+    *,
+    file_format: str = "pdf",
 ) -> ResumeUploadResponse:
     # Claimed before any parsing, storage I/O, or DB row: a profile already at its cap is
     # refused for free, without paying for a parse that was always going to be thrown away.
@@ -243,12 +276,15 @@ def process_resume_upload(
     # _cleanup_after_storage_failure).
     storage_key: Optional[str] = None
     try:
-        raw_text = extract_text_from_pdf(file_bytes)
+        extract_text, default_suffix = _EXTRACTORS[file_format]
+        raw_text = extract_text(file_bytes)
         # Before the save, deliberately. If the provider cannot say where it writes, the honest
         # outcome is that nothing is stored -- an object on disk that no row can be proved to
         # point at is the orphan this stage exists to stop manufacturing.
         destination = capture_destination(storage)
-        storage_key = _save_upload(storage, profile_id, filename, file_bytes)
+        storage_key = _save_upload(
+            storage, profile_id, filename, file_bytes, default_suffix=default_suffix
+        )
         # Durable on its own, before the Resume row below is even built -- see that function's
         # own docstring for why this cannot wait to be bundled with the insert that follows.
         mark_slot_pending_upload(db, claim_id, storage_key)
@@ -413,18 +449,31 @@ class ResumeFileUnavailable(Exception):
     """The Resume row exists but its bytes could not be read back from storage."""
 
 
+#: Phase M2: the one place that decides what to serve `GET /resumes/{id}/file` back as. Keyed
+#: off the stored object's own key suffix -- never off a client-supplied value -- since that
+#: suffix is exactly what _save_upload wrote at upload time from the format the API layer
+#: detected from the file's actual bytes. Unlike `_EXTRACTORS`, this has no caller-side
+#: default: a suffix that is not either known value falls through to the PDF media type below,
+#: which is the correct answer for every pre-M2 resume (all of which are PDFs).
+_MEDIA_TYPE_BY_SUFFIX = {
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pdf": "application/pdf",
+}
+
+
 def get_resume_file(
     db: Session, resume_id: int, profile_id: int, storage: StorageProvider
-) -> Optional[tuple[bytes, str]]:
-    """Return (pdf_bytes, download_filename) for a resume the caller owns, else None.
+) -> Optional[tuple[bytes, str, str]]:
+    """Return (file_bytes, download_filename, media_type) for a resume the caller owns, else
+    None.
 
     Ownership is checked the same way get_resume_analysis does -- the row is fetched by id and
     then rejected unless it belongs to this profile, so another student's resume_id is a plain
     404 rather than a 403 that would confirm the id exists.
 
     The storage key is never returned to the caller: it is an internal, randomized path, and
-    handing it out would leak where uploads live. The client gets bytes and the student's own
-    original filename, nothing else.
+    handing it out would leak where uploads live. The client gets bytes, the student's own
+    original filename, and the media type to label them with -- nothing else.
     """
     resume = db.get(Resume, resume_id)
     if resume is None or resume.profile_id != profile_id:
@@ -443,7 +492,8 @@ def get_resume_file(
         logger.warning("Resume file unreadable for resume_id=%s: %s", resume.id, type(exc).__name__)
         raise ResumeFileUnavailable from exc
 
-    return data, resume.original_filename or "resume.pdf"
+    media_type = _MEDIA_TYPE_BY_SUFFIX.get(Path(resume.file_path).suffix.lower(), "application/pdf")
+    return data, resume.original_filename or "resume.pdf", media_type
 
 
 def delete_resume(db: Session, resume_id: int, profile_id: int, storage: StorageProvider) -> bool:

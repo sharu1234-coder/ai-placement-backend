@@ -7,6 +7,7 @@ from app.ai.schemas.resume import ParsedResume, ResumeExperience
 from app.ai.schemas.resume_ats_check import GeneratedAtsCheckContent, GeneratedFindingRephrase
 from app.core.config import settings
 from app.main import app
+from tests.fixtures.docx_helpers import make_minimal_docx
 from tests.fixtures.pdf_helpers import make_pdf_with_text
 
 SAMPLE_PARSED_RESUME = ParsedResume(
@@ -116,6 +117,38 @@ def test_create_ats_check_success(client, auth_headers, use_fake_ai):
     }
     assert body["ai_summary"]  # never blank
     assert body["raw_text"]
+
+
+def test_create_ats_check_for_a_docx_resume_succeeds_without_pdf_layout_signals(
+    client, auth_headers, use_fake_ai
+):
+    """A DOCX resume has no PDF bytes for extract_layout_signals to reopen -- generate_ats_check
+    must skip that attempt (rather than pass fitz non-PDF bytes) and still produce a complete
+    check from the deterministic text-only checks plus the AI summary, exactly as it already
+    does for a PDF whose storage destination cannot be confirmed."""
+    use_fake_ai(FakeAIProvider(resume=SAMPLE_PARSED_RESUME))
+    upload_resp = client.post(
+        "/resumes",
+        files={
+            "file": (
+                "resume.docx",
+                make_minimal_docx(tuple(RESUME_TEXT.splitlines())),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        headers=auth_headers,
+    )
+    assert upload_resp.status_code == 201
+    resume_id = upload_resp.json()["id"]
+
+    resp = client.post(f"/resumes/{resume_id}/ats-check", json={}, headers=auth_headers)
+
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["resume_id"] == resume_id
+    assert 0 <= body["overall_score"] <= 100
+    assert len(body["category_breakdown"]) == 8
+    assert body["ai_summary"]
 
 
 def test_create_ats_check_with_target_role(client, auth_headers, use_fake_ai):

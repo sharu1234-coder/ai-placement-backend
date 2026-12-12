@@ -313,6 +313,53 @@ class Settings(BaseSettings):
     # app/models/resume_slot_claim.py).
     resume_max_per_profile: int = 20
 
+    # Phase M2 (DOCX ingestion). A DOCX is a ZIP package, so "how big can the file be" and
+    # "how big can it get once decompressed" are two different questions -- the 10MB upload
+    # cap in app/api/resumes.py answers the first, these answer the second, third and fourth.
+    #
+    # A real resume DOCX -- document.xml, styles.xml, [Content_Types].xml, a few rels/theme/
+    # font-table parts, docProps, and perhaps one or two small embedded images -- sits well
+    # under 20 parts. 50 leaves headroom for a document with several images while still
+    # rejecting an entry-flood (thousands of near-empty members), which costs real time and
+    # memory for zipfile to index via its central directory before a single byte is read.
+    resume_max_docx_entries: int = 50
+
+    # The sum of every entry's *actual* decompressed bytes, counted while streaming (never
+    # trusted from the ZIP's own declared `file_size`, which an attacker controls) -- see
+    # app/services/resume_docx_parsing.py. A resume with a couple of megapixel photos
+    # decompresses to a few MB at most; 20MB is generous for that while still bounding a
+    # package that would otherwise claim gigabytes from a handful of compressed KB.
+    resume_max_docx_total_uncompressed_bytes: int = 20_000_000
+
+    # The same streaming cap, applied per entry, so one pathological member cannot alone
+    # consume the whole archive-wide budget before the running total even has a chance to
+    # catch it -- defense in depth alongside the total above, not a replacement for it.
+    resume_max_docx_entry_uncompressed_bytes: int = 10_000_000
+
+    # Decompressed-to-compressed ratio, measured against the same actually-counted bytes.
+    # Ordinary XML resume content compresses maybe 5-10x; even a repetitive but legitimate
+    # document rarely clears a few dozen. Classic zip-bomb constructions run into the
+    # thousands, so 100x is comfortably above any real document while still catching those.
+    resume_max_docx_compression_ratio: int = 100
+
+    # A ceiling on the number of paragraph/table-cell nodes walked while extracting text,
+    # checked while accumulating (same discipline as resume_max_extracted_text_chars below).
+    # Needed because a document built almost entirely of empty paragraphs would cost real CPU
+    # walking the tree without ever tripping the character-count limit, which only measures
+    # the text those nodes contain. A dense multi-page CV with tables runs to a few hundred
+    # such nodes; 20,000 is far above that and only bounds genuine structural abuse.
+    resume_max_docx_structure_nodes: int = 20_000
+
+    # Reuses resume_max_extracted_text_chars (not a separate constant): the extracted text
+    # feeds the same AI-parsing and ATS pipeline regardless of which format it came from, so
+    # one shared ceiling is both simpler and keeps both formats to the same downstream cost.
+
+    # Mirrors resume_parse_max_concurrency's reasoning exactly, as its own independently
+    # tunable knob: each DOCX parse also runs in its own subprocess (see
+    # app/services/resume_docx_parsing.py), so this bounds how many of those -- separately
+    # from how many PDF-parser subprocesses -- may be alive at once.
+    resume_docx_parse_max_concurrency: int = 4
+
     @field_validator("database_url")
     @classmethod
     def _normalise_postgres_scheme(cls, value: str) -> str:

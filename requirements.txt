@@ -61,6 +61,16 @@ PyMuPDF==1.24.14
 # the CVE bumps in this file.
 python-multipart==0.0.32
 
+# Phase M2 (DOCX resume ingestion) -- app/services/resume_docx_parsing.py parses
+# word/document.xml with defusedxml.ElementTree.fromstring(forbid_dtd=True,
+# forbid_entities=True, forbid_external=True) rather than the stdlib xml.etree directly: the
+# stdlib parser has no option to refuse a DOCTYPE or an entity declaration at all, which is
+# exactly the XXE/billion-laughs surface an untrusted uploaded DOCX's XML is. Pure Python, no
+# native extension, no transitive dependencies of its own (confirmed via `pip show`) -- was
+# already present in this environment as a transitive dependency of `py-serializable`, now
+# pinned explicitly because the app imports it directly.
+defusedxml==0.7.1
+
 # Voice (Stage 10) -- dev-only local STT/TTS for OllamaProvider. Swap for a cloud provider
 # before real user testing (see README).
 faster-whisper==1.2.1
