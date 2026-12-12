@@ -6,10 +6,13 @@ recommendation_priority) together with the two existing deterministic engines
 immutable JobResumeAnalysis row per run. Mirrors ats_check_service.generate_ats_check's shape
 (load -> score -> persist), extended to be JD-specific and resume-version-pinned.
 
-No AI call is made here (Phase 5 adds AI-worded recommendation text on top of these facts,
-without changing them). Every field below is either copied verbatim from a stored row or
-computed by a pure function from Phase 2 -- which is also why this analysis stays fully
-usable with no AI provider involved at all, per Section 6 of the M3 brief.
+Every field EXCEPT RecommendationItemV2Read.ai_insight is either copied verbatim from a
+stored row or computed by a pure function from Phase 2 -- which is also why this analysis
+stays fully usable with no AI provider involved at all, per Section 6 of the M3 brief. The
+one AI call this module makes (Phase 5, see _generate_recommendation_insights below) only
+ever attaches additive prose to a recommendation id that already exists; it can never create,
+drop, or re-score a requirement match, and its complete failure degrades silently to every
+ai_insight being None, never to a failed analysis.
 """
 
 import logging
@@ -18,6 +21,10 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
+from app.ai.input_guard import render_prompt
+from app.ai.output_guard import leaking_field
+from app.ai.provider import AIGenerationError, AIProvider
+from app.ai.schemas.ats_intelligence_insight import GeneratedAtsIntelligenceInsights
 from app.models.job_description import JobDescription
 from app.models.job_resume_analysis import JobResumeAnalysis
 from app.models.requirement import Requirement
@@ -33,6 +40,8 @@ from app.schemas.ats_intelligence import (
     RecommendationItemV2Read,
     RequirementMatchRead,
 )
+from app.services import jd_grounding
+from app.services.ai_boundary import outside_transaction
 from app.services.ats_scoring.engine import score_resume
 from app.services.date_intelligence import detect_overlaps, interpret_entry_dates
 from app.services.recommendation_priority import assign_priority, requires_confirmation
@@ -41,6 +50,10 @@ from app.services.resume_service import ResumeStorageUnconfirmed, confirm_destin
 from app.storage.provider import StorageError, StorageProvider
 
 logger = logging.getLogger(__name__)
+
+_INSIGHT_PROMPT_PATH = (
+    Path(__file__).resolve().parent.parent / "ai" / "prompts" / "ats_intelligence_insight_v1.txt"
+)
 
 SCORING_VERSION = "m3.v1"
 
@@ -190,16 +203,30 @@ def _date_intelligence(
     return entries, overlaps
 
 
-def _recommendations(requirement_matches: List[RequirementMatchRead]) -> List[RecommendationItemV2Read]:
+def _recommendation_candidates(requirement_matches: List[RequirementMatchRead]) -> List[RequirementMatchRead]:
+    """The same non-MATCHED, prioritized, capped selection _recommendations below renders --
+    split out so the AI insight step (which needs this exact set, before any prose is
+    attached) and _recommendations can never drift apart into two different selections."""
     candidates = [m for m in requirement_matches if m.match_state != "MATCHED"]
     candidates.sort(key=lambda m: (_PRIORITY_RANK[assign_priority(m.importance, m.match_state)], m.value))
+    return candidates[:_MAX_RECOMMENDATIONS]
 
+
+def _recommendation_id(m: RequirementMatchRead) -> str:
+    return f"req-{m.requirement_id}"
+
+
+def _recommendations(
+    candidates: List[RequirementMatchRead], insights: Optional[Dict[str, str]] = None
+) -> List[RecommendationItemV2Read]:
+    insights = insights or {}
     items = []
-    for m in candidates[:_MAX_RECOMMENDATIONS]:
+    for m in candidates:
         priority = assign_priority(m.importance, m.match_state)
+        rec_id = _recommendation_id(m)
         items.append(
             RecommendationItemV2Read(
-                id=f"req-{m.requirement_id}",
+                id=rec_id,
                 title=f'Address "{m.value}"',
                 explanation=m.explanation,
                 priority=priority,
@@ -209,9 +236,64 @@ def _recommendations(requirement_matches: List[RequirementMatchRead]) -> List[Re
                 requires_confirmation=requires_confirmation(m.match_state),
                 is_actionable=True,
                 missing_vs_unclear="missing" if m.match_state == "NOT_FOUND" else "unclear",
+                ai_insight=insights.get(rec_id),
             )
         )
     return items
+
+
+def _build_insight_prompt(
+    role_title: str, facts: jd_grounding.ResumeFacts, recommendations: List[jd_grounding.GroundedRecommendation]
+) -> str:
+    template = _INSIGHT_PROMPT_PATH.read_text(encoding="utf-8")
+    return render_prompt(
+        template,
+        role_title=role_title or "this role",
+        resume_facts=jd_grounding.render_resume_facts(facts),
+        recommendation_context=jd_grounding.render_recommendation_context(recommendations),
+        max_count=len(recommendations),
+    )
+
+
+def _generate_recommendation_insights(
+    db: Session,
+    ai_provider: AIProvider,
+    profile_id: int,
+    role_title: Optional[str],
+    candidates: List[RequirementMatchRead],
+) -> Dict[str, str]:
+    """Phase 5. Best-effort: any failure here (no provider, a provider error, leaked prompt
+    scaffolding) is caught and logged, and the caller proceeds with an empty dict -- every
+    ai_insight simply stays None, which is a fully valid, already-complete analysis per this
+    module's own docstring. Never called with an empty `candidates` list by its one caller
+    below, since there would be nothing for the AI to write about.
+    """
+    try:
+        facts = jd_grounding.collect_resume_facts(db, profile_id)
+        grounded = [
+            jd_grounding.GroundedRecommendation(
+                id=_recommendation_id(m),
+                requirement_value=m.value,
+                category=m.category,
+                importance=m.importance,
+                match_state=m.match_state,
+                resume_evidence=m.resume_evidence,
+            )
+            for m in candidates
+        ]
+        prompt = _build_insight_prompt(role_title, facts, grounded)
+        # Outside any transaction (same discipline as jd_service._build_prep_plan_prompt's
+        # caller): everything the prompt needed has already been read above.
+        with outside_transaction(db):
+            candidate = ai_provider.generate_structured(prompt, GeneratedAtsIntelligenceInsights)
+        leaked = leaking_field(candidate)
+        if leaked is not None:
+            raise AIGenerationError(f"ATS insight output leaked prompt scaffolding in field {leaked}")
+        return jd_grounding.ground_recommendation_insights(facts, grounded, candidate.insights)
+    except AIGenerationError as exc:
+        logger.warning("AI ATS-insight generation failed for profile_id=%s, continuing without it: %s",
+                        profile_id, exc)
+        return {}
 
 
 def _load_pdf_bytes(resume: Resume, storage: StorageProvider) -> Optional[bytes]:
@@ -235,6 +317,7 @@ def create_job_resume_analysis(
     jd_id: int,
     resume_id: int,
     storage: StorageProvider,
+    ai_provider: AIProvider,
 ) -> Optional[AtsIntelligenceAnalysisRead]:
     jd = db.get(JobDescription, jd_id)
     if jd is None or jd.profile_id != profile_id:
@@ -269,7 +352,14 @@ def create_job_resume_analysis(
     date_entries, date_overlaps = _date_intelligence(
         resume_analysis.extracted_experience, resume_analysis.extracted_education
     )
-    recommendations = _recommendations(requirement_matches)
+
+    recommendation_candidates = _recommendation_candidates(requirement_matches)
+    insights: Dict[str, str] = {}
+    if recommendation_candidates:
+        insights = _generate_recommendation_insights(
+            db, ai_provider, profile_id, jd.role_title, recommendation_candidates
+        )
+    recommendations = _recommendations(recommendation_candidates, insights)
 
     row = JobResumeAnalysis(
         jd_id=jd_id,

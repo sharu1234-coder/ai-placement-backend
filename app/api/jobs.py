@@ -378,6 +378,7 @@ def create_ats_intelligence_analysis(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     storage: StorageProvider = Depends(get_storage_provider),
+    ai_provider: AIProvider = Depends(get_ai_provider),
 ) -> AtsIntelligenceAnalysisRead:
     """Unlike POST /{jd_id}/match, this is deliberately NOT collapsed onto one result per
     (jd_id, resume_id): Feature H's "update your resume, run a new analysis" must always be
@@ -385,13 +386,23 @@ def create_ats_intelligence_analysis(
     request being retransmitted (e.g. a client-side retry on a dropped response), via
     request-identity dedupe -- a second, deliberate click with no shared key always analyses
     fresh.
+
+    ai_provider is passed through for Phase 5's recommendation insight wording only -- a
+    provider failure there never surfaces here (see _generate_recommendation_insights), so
+    this endpoint has no AI-specific error branch of its own, unlike the 422 just below for a
+    resume that has not finished analysis yet.
     """
     profile = get_or_create_profile(db, current_user)
 
     def perform() -> tuple[AtsIntelligenceAnalysisRead, int]:
         try:
             result = create_job_resume_analysis(
-                db, profile_id=profile.id, jd_id=jd_id, resume_id=payload.resume_id, storage=storage
+                db,
+                profile_id=profile.id,
+                jd_id=jd_id,
+                resume_id=payload.resume_id,
+                storage=storage,
+                ai_provider=ai_provider,
             )
         except ResumeNotAnalyzedError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))

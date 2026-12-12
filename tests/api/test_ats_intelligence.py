@@ -1,6 +1,9 @@
+import re
+
 import pytest
 
-from app.ai.provider import AIProvider, get_ai_provider
+from app.ai.provider import AIGenerationError, AIProvider, get_ai_provider
+from app.ai.schemas.ats_intelligence_insight import GeneratedAtsInsight, GeneratedAtsIntelligenceInsights
 from app.ai.schemas.jd import AIParsedJD, JDRequirementItem
 from app.ai.schemas.resume import ParsedResume, ResumeExperience, ResumeProject
 from app.api.deps import get_db
@@ -41,15 +44,21 @@ SAMPLE_PARSED_RESUME = ParsedResume(
 
 
 class FakeAIProvider(AIProvider):
-    def __init__(self, jd=None, resume=None):
+    def __init__(self, jd=None, resume=None, insights=None):
         self._jd = jd
         self._resume = resume
+        # Empty by default: most tests here are about matching/scoring, not Phase 5 wording,
+        # and an empty list is exactly what a real provider with nothing safe to ground would
+        # also return -- every ai_insight stays None, same as the no-AI-provider case.
+        self._insights = insights if insights is not None else GeneratedAtsIntelligenceInsights(insights=[])
 
     def generate_structured(self, prompt, schema):
         if schema is AIParsedJD:
             return self._jd
         if schema is ParsedResume:
             return self._resume
+        if schema is GeneratedAtsIntelligenceInsights:
+            return self._insights
         raise AssertionError(f"Unexpected schema requested in test: {schema}")
 
     def generate_text(self, prompt):
@@ -260,3 +269,104 @@ def test_compare_not_found_for_analysis_outside_this_jd(client, auth_headers, us
         f"/jobs/{other_jd_id}/ats-intelligence/compare?from={analysis_id}&to={analysis_id}", headers=auth_headers
     )
     assert resp.status_code == 404
+
+
+class RecommendationInsightAIProvider(AIProvider):
+    """Phase 5 end-to-end fixture: returns one insight for every recommendation id it finds
+    quoted in the prompt (e.g. "id req-7:") rather than a hardcoded id, since the test cannot
+    predict which requirement_id the database assigns ahead of the real POST call."""
+
+    def __init__(self, jd, resume, insight_text):
+        self._jd = jd
+        self._resume = resume
+        self._insight_text = insight_text
+
+    def generate_structured(self, prompt, schema):
+        if schema is AIParsedJD:
+            return self._jd
+        if schema is ParsedResume:
+            return self._resume
+        if schema is GeneratedAtsIntelligenceInsights:
+            ids = re.findall(r"id (req-\d+):", prompt)
+            return GeneratedAtsIntelligenceInsights(
+                insights=[GeneratedAtsInsight(id=i, insight=self._insight_text) for i in ids]
+            )
+        raise AssertionError(f"Unexpected schema requested in test: {schema}")
+
+    def generate_text(self, prompt):
+        return "fake text"
+
+
+class FailingInsightAIProvider(AIProvider):
+    """JD/resume parsing succeeds normally, but the Phase 5 insight call always fails --
+    proving create_job_resume_analysis degrades silently rather than failing the analysis."""
+
+    def __init__(self, jd, resume):
+        self._jd = jd
+        self._resume = resume
+
+    def generate_structured(self, prompt, schema):
+        if schema is AIParsedJD:
+            return self._jd
+        if schema is ParsedResume:
+            return self._resume
+        if schema is GeneratedAtsIntelligenceInsights:
+            raise AIGenerationError("simulated provider outage")
+        raise AssertionError(f"Unexpected schema requested in test: {schema}")
+
+    def generate_text(self, prompt):
+        return "fake text"
+
+
+def _setup_jd_and_resume_with_provider(client, headers, use_fake_ai, provider):
+    use_fake_ai(provider)
+    resume_resp = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("some resume text"), "application/pdf")},
+        headers=headers,
+    )
+    jd_resp = client.post("/jobs", json={"raw_text": "We need a backend engineer."}, headers=headers)
+    return jd_resp.json()["id"], resume_resp.json()["id"]
+
+
+def test_create_analysis_attaches_a_grounded_ai_insight_to_a_recommendation(client, auth_headers, use_fake_ai):
+    insight_text = "Your Cluster Orchestrator project already uses Python, a good base to build from."
+    provider = RecommendationInsightAIProvider(SAMPLE_PARSED_JD, SAMPLE_PARSED_RESUME, insight_text)
+    jd_id, resume_id = _setup_jd_and_resume_with_provider(client, auth_headers, use_fake_ai, provider)
+
+    resp = client.post(f"/jobs/{jd_id}/ats-intelligence", json={"resume_id": resume_id}, headers=auth_headers)
+    assert resp.status_code == 201
+    body = resp.json()
+
+    insights = [r["ai_insight"] for r in body["recommendations"] if r["ai_insight"]]
+    assert insight_text in insights
+
+
+def test_create_analysis_drops_an_insight_that_claims_a_missing_skill_is_already_present(
+    client, auth_headers, use_fake_ai
+):
+    """The AWS recommendation is NOT_FOUND -- an insight asserting the candidate already has
+    it must never reach the student, even though it is otherwise grounded (it names the real
+    Cluster Orchestrator project)."""
+    insight_text = "You already have strong AWS experience through your Cluster Orchestrator project."
+    provider = RecommendationInsightAIProvider(SAMPLE_PARSED_JD, SAMPLE_PARSED_RESUME, insight_text)
+    jd_id, resume_id = _setup_jd_and_resume_with_provider(client, auth_headers, use_fake_ai, provider)
+
+    resp = client.post(f"/jobs/{jd_id}/ats-intelligence", json={"resume_id": resume_id}, headers=auth_headers)
+    assert resp.status_code == 201
+    body = resp.json()
+
+    assert body["recommendations"]
+    assert all(r["ai_insight"] is None for r in body["recommendations"])
+
+
+def test_create_analysis_succeeds_with_no_insights_when_the_ai_provider_fails(client, auth_headers, use_fake_ai):
+    provider = FailingInsightAIProvider(SAMPLE_PARSED_JD, SAMPLE_PARSED_RESUME)
+    jd_id, resume_id = _setup_jd_and_resume_with_provider(client, auth_headers, use_fake_ai, provider)
+
+    resp = client.post(f"/jobs/{jd_id}/ats-intelligence", json={"resume_id": resume_id}, headers=auth_headers)
+    assert resp.status_code == 201
+    body = resp.json()
+
+    assert body["recommendations"]
+    assert all(r["ai_insight"] is None for r in body["recommendations"])

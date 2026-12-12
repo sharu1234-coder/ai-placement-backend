@@ -71,6 +71,12 @@ class RecommendationItemV2Read(BaseModel):
     requires_confirmation: bool
     is_actionable: bool
     missing_vs_unclear: Literal["missing", "unclear"]
+    # Phase 5 -- AI-worded elaboration on top of `explanation` above, never a replacement for
+    # it. `explanation` is deterministic and always present; this is additive, evidence-
+    # grounded prose (see app/services/jd_grounding.py's ground_recommendation_insights) that
+    # may be absent -- no AI provider, an AI failure, or nothing the model could safely ground
+    # all leave this None, and the recommendation is still fully complete without it.
+    ai_insight: Optional[str] = None
 
 
 class ComponentScoresRead(BaseModel):
