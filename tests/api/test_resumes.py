@@ -7,6 +7,18 @@ from app.ai.provider import AIGenerationError, AIProvider, get_ai_provider
 from app.ai.schemas.resume import ParsedResume, ResumeEducation, ResumeExperience
 from app.core.config import settings
 from app.main import app
+from tests.fixtures.docx_helpers import (
+    make_docx_image_only,
+    make_docx_missing_document_part,
+    make_docx_with_duplicate_entries,
+    make_docx_with_encrypted_entry,
+    make_docx_with_hyperlink,
+    make_docx_with_list_items,
+    make_docx_with_table,
+    make_docx_wrong_content_type_declaration,
+    make_malformed_docx_zip,
+    make_minimal_docx,
+)
 from tests.fixtures.pdf_helpers import (
     make_empty_pdf,
     make_encrypted_pdf,
@@ -14,6 +26,8 @@ from tests.fixtures.pdf_helpers import (
     make_pdf_with_pages,
     make_pdf_with_text,
 )
+
+_DOCX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 SAMPLE_PARSED_RESUME = ParsedResume(
     skills=["Python", "SQL"],
@@ -860,3 +874,247 @@ def test_a_replayed_upload_does_not_consume_a_second_slot(client, auth_headers, 
         headers=auth_headers,
     )
     assert second.status_code == 409
+
+
+# --- Phase M2: DOCX resume ingestion, mirroring the PDF tests above -------------------------
+
+
+def test_upload_docx_resume_success(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    docx_bytes = make_minimal_docx(("Jane Doe - Python developer with SQL experience.",))
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["parse_status"] == "completed"
+    assert body["analysis"]["skills"] == ["Python", "SQL"]
+    assert body["analysis"]["ats_score"] == 72.0
+
+
+def test_upload_docx_with_list_and_table_content_is_parsed_through_to_completion(
+    client, auth_headers, use_fake_ai
+):
+    """Not a re-test of extraction correctness (tests/unit/test_resume_docx_parsing_bounds.py
+    already proves that) -- this proves the richer document shapes flow all the way through
+    the real upload route without the lifecycle itself choking on them."""
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={
+            "file": (
+                "resume.docx",
+                make_docx_with_table((("Skill", "Level"), ("Python", "5 years"))),
+                _DOCX_CONTENT_TYPE,
+            )
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    assert resp.json()["parse_status"] == "completed"
+
+
+def test_pdf_and_docx_uploads_share_the_same_per_profile_slot_cap(
+    client, auth_headers, use_fake_ai, monkeypatch
+):
+    monkeypatch.setattr(settings, "resume_max_per_profile", 2)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    first = client.post(
+        "/resumes",
+        files={"file": ("resume.pdf", make_pdf_with_text("PDF resume"), "application/pdf")},
+        headers=auth_headers,
+    )
+    assert first.status_code == 201
+
+    second = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_minimal_docx(("DOCX resume",)), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert second.status_code == 201
+
+    third = client.post(
+        "/resumes",
+        files={"file": ("resume2.docx", make_minimal_docx(("One too many",)), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert third.status_code == 409
+
+
+def test_upload_rejects_a_docx_that_is_not_actually_a_zip(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", b"not a zip at all", _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 415
+
+
+def test_upload_rejects_spoofed_docx_content_type(client, auth_headers, use_fake_ai):
+    """Content-Type is client-controlled -- claiming the DOCX media type on bytes that are
+    not a ZIP at all must still be refused against the actual bytes."""
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", b"this is definitely not a docx", _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 415
+
+
+def test_upload_rejects_an_unreadable_docx_zip(client, auth_headers, use_fake_ai):
+    """Clears the magic-byte sniff (real ZIP local-file-header signature) but has no valid
+    structure after it -- refused deeper in, as a 422 rather than a 415, mirroring how an
+    unreadable-but-PDF-magic'd PDF is already treated."""
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_malformed_docx_zip(), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+
+
+def test_upload_rejects_a_docx_missing_its_document_part(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_docx_missing_document_part(), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+
+
+def test_upload_rejects_a_docx_whose_content_types_do_not_declare_a_word_document(
+    client, auth_headers, use_fake_ai
+):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={
+            "file": ("resume.docx", make_docx_wrong_content_type_declaration(), _DOCX_CONTENT_TYPE)
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+
+
+def test_upload_rejects_a_docx_with_duplicate_document_part_entries(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_docx_with_duplicate_entries(), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+
+
+def test_upload_rejects_an_encrypted_docx(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_docx_with_encrypted_entry(), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+
+
+def test_upload_rejects_an_image_only_docx_with_an_ocr_explanation(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_docx_image_only(), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+    assert "OCR" in resp.json()["detail"]
+
+
+def test_ai_failure_still_creates_docx_resume_with_failed_status(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(should_fail=True))
+
+    resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_minimal_docx(("Some resume text.",)), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["parse_status"] == "failed"
+    assert body["analysis"] is None
+
+
+def test_get_resume_file_returns_the_uploaded_docx_with_its_own_media_type(
+    client, auth_headers, use_fake_ai
+):
+    """The download route must not hardcode the PDF media type -- a DOCX resume must come
+    back labelled (and byte-identical) as a DOCX, not mislabelled as a PDF the in-app viewer
+    would then fail to render."""
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+    docx_bytes = make_docx_with_hyperlink("my-portfolio.example")
+
+    resume_id = client.post(
+        "/resumes",
+        files={"file": ("my cv.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    ).json()["id"]
+
+    resp = client.get(f"/resumes/{resume_id}/file", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.content == docx_bytes
+    assert resp.headers["content-type"] == _DOCX_CONTENT_TYPE
+    assert resp.headers["content-disposition"] == 'inline; filename="my cv.docx"'
+
+
+def test_delete_docx_resume(client, auth_headers, use_fake_ai):
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+
+    upload_resp = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", make_minimal_docx(("Some resume text.",)), _DOCX_CONTENT_TYPE)},
+        headers=auth_headers,
+    )
+    resume_id = upload_resp.json()["id"]
+
+    resp = client.delete(f"/resumes/{resume_id}", headers=auth_headers)
+    assert resp.status_code == 204
+    assert client.get(f"/resumes/{resume_id}/analysis", headers=auth_headers).status_code == 404
+
+
+def test_a_replayed_docx_upload_does_not_consume_a_second_slot(
+    client, auth_headers, use_fake_ai, monkeypatch
+):
+    monkeypatch.setattr(settings, "resume_max_per_profile", 1)
+    use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
+    docx_bytes = make_docx_with_list_items(("Idempotent upload",))
+
+    first = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
+        headers={**auth_headers, "Idempotency-Key": "docx-retry-test-key-001"},
+    )
+    assert first.status_code == 201
+    first_id = first.json()["id"]
+
+    replay = client.post(
+        "/resumes",
+        files={"file": ("resume.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
+        headers={**auth_headers, "Idempotency-Key": "docx-retry-test-key-001"},
+    )
+    assert replay.status_code == 201
+    assert replay.json()["id"] == first_id

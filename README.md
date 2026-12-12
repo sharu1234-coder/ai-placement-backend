@@ -175,6 +175,59 @@ Raw audio is never stored. An audio answer is transcribed in memory and the reco
 discarded; `interview_answers.audio_url` stays NULL by design. Transcripts are not used for
 model training.
 
+## Resume uploads (PDF & DOCX)
+
+`POST /resumes` accepts either a PDF or a Microsoft Word `.docx` (WordprocessingML) resume
+through the same endpoint, the same 10MB size cap, the same per-profile slot cap
+(`resume_max_per_profile`), and the same idempotency/slot-claim/storage-erasure guarantees --
+see `app/services/resume_service.py`. Legacy `.doc` (the pre-2007 binary format) is not
+supported; OCR for scanned/image-only content is not supported for either format.
+
+**Format validation is three layers deep, and all three run on the file's actual bytes, never
+on the client-supplied `Content-Type` header or filename:**
+
+1. `app/api/resumes.py`'s `_sniff_file_format` checks the magic number (`%PDF-` or the ZIP
+   local-file-header signature) before anything else is even attempted.
+2. For a DOCX, `app/services/resume_docx_parsing.py` additionally confirms the ZIP's own
+   `[Content_Types].xml` declares `word/document.xml` as the WordprocessingML main document --
+   a renamed ZIP that happens to share DOCX's four magic bytes is refused here, not accepted
+   because the extension matched.
+3. The extracted text is required to be non-blank; an image-only or text-box-only document
+   (nothing for either parser to read) is refused with a message that says OCR is not
+   supported, rather than silently returning an empty resume.
+
+**DOCX security boundaries** (`app/services/resume_docx_parsing.py`): a DOCX is a ZIP of XML
+parts, so it is treated as untrusted on two independent axes. The archive itself is bounded by
+entry count, decompressed size (both per-entry and archive-wide), and compression ratio --
+every byte count is the actual number of bytes the decompressor yields while streaming, never
+the archive's own declared (attacker-controlled) size field, so a crafted archive cannot lie
+its way past the check it is trying to evade. Entry names are validated against path
+traversal and duplicates; an encrypted entry is refused on its flag bit alone, before this
+parser ever tries to open it. The XML inside is parsed with `defusedxml`
+(`forbid_dtd=forbid_entities=forbid_external=True`), which refuses a DOCTYPE, an entity
+declaration, or an external reference before any expansion is attempted -- closing the
+XXE/billion-laughs surface the stdlib `xml.etree.ElementTree` has no built-in refusal for. The
+whole pipeline -- ZIP inspection, XML parse, and the text walk -- runs inside the same kind of
+killable subprocess `app/services/resume_parsing.py` already uses for PDFs, bounded by its own
+wall-clock budget (`resume_parse_timeout_seconds`) and its own concurrency limit
+(`resume_docx_parse_max_concurrency`), independent of the PDF parser's.
+
+Configurable limits, all in `app/core/config.py` with the reasoning for each number recorded
+next to it: `resume_max_docx_entries` (50), `resume_max_docx_total_uncompressed_bytes`
+(20MB), `resume_max_docx_entry_uncompressed_bytes` (10MB),
+`resume_max_docx_compression_ratio` (100x), `resume_max_docx_structure_nodes` (20,000),
+`resume_docx_parse_max_concurrency` (4). Extracted text shares `resume_max_extracted_text_chars`
+(50,000) with the PDF path, since both feed the same downstream AI-parsing/ATS pipeline.
+
+**What text extraction does and does not cover:** paragraphs, bulleted/numbered lists (rendered
+as `- item`), tables (cells pipe-joined per row), a hyperlink's own display text, and Unicode
+throughout -- all walked once, in document order, directly from `word/document.xml`'s body, so
+a table's cells are never also counted by a separate "every paragraph" pass. Headers, footers,
+footnotes/endnotes, text boxes, embedded objects, and field codes (e.g. a PAGE field) are
+**not** extracted -- the walk never descends into `w:drawing` (where a text box's content
+lives), specifically so a floating text box cannot be spliced into the middle of an unrelated
+paragraph's reading order. Macros and embedded objects are never executed.
+
 ## Status
 
 **Real bug found via reproduction: malformed Ollama response crashed instead of failing

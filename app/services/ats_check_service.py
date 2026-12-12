@@ -107,28 +107,38 @@ def generate_ats_check(
     analysis = db.query(ResumeAnalysis).filter(ResumeAnalysis.resume_id == resume_id).first()
 
     pdf_bytes: Optional[bytes] = None
-    try:
-        # The destination is confirmed before the read, like every other object path on a
-        # resume. What happens on a refusal is different here, and deliberately so: this read
-        # is already best-effort -- `score_resume` falls back to text-only checks when the PDF
-        # is unavailable -- so a refusal degrades exactly as an unreadable file does, and the
-        # student still gets a check. Turning it into a hard failure would break a working
-        # feature for every resume uploaded before identity capture, which is a worse answer
-        # than a slightly weaker score. The reason is logged with its code either way.
-        #
-        # What it must not do is read from an unconfirmed destination, because the key is a
-        # random path and the one case that does not simply 404 is scoring a student against
-        # bytes that are not theirs.
-        confirm_destination(resume, storage, action="score")
-        pdf_bytes = storage.load(resume.file_path)
-    except ResumeStorageUnconfirmed as exc:
-        logger.warning(
-            "Scoring resume_id=%s without its PDF: storage not confirmed (%s)",
-            resume_id,
-            exc.code,
-        )
-    except StorageError as exc:
-        logger.warning("Could not load stored PDF for resume_id=%s: %s", resume_id, exc)
+    # Phase M2: extract_layout_signals (app/services/ats_scoring/layout.py) only ever knows
+    # how to reopen a PDF -- its own fitz.open(..., filetype="pdf") call is the one place that
+    # matters. A DOCX-sourced resume is skipped here, before any storage read is attempted,
+    # rather than loaded and handed to that call anyway: the two would behave identically in
+    # the end (fitz would refuse non-PDF bytes, extract_layout_signals already catches that and
+    # returns None, score_resume already falls back to text-only checks on None -- see below),
+    # but attempting a read and an open that can never succeed, every time, would both waste
+    # the I/O and log a "could not reopen" warning that is not actually telling an operator
+    # anything went wrong. This changes nothing about PDF resumes' scoring.
+    if Path(resume.file_path).suffix.lower() == ".pdf":
+        try:
+            # The destination is confirmed before the read, like every other object path on a
+            # resume. What happens on a refusal is different here, and deliberately so: this read
+            # is already best-effort -- `score_resume` falls back to text-only checks when the PDF
+            # is unavailable -- so a refusal degrades exactly as an unreadable file does, and the
+            # student still gets a check. Turning it into a hard failure would break a working
+            # feature for every resume uploaded before identity capture, which is a worse answer
+            # than a slightly weaker score. The reason is logged with its code either way.
+            #
+            # What it must not do is read from an unconfirmed destination, because the key is a
+            # random path and the one case that does not simply 404 is scoring a student against
+            # bytes that are not theirs.
+            confirm_destination(resume, storage, action="score")
+            pdf_bytes = storage.load(resume.file_path)
+        except ResumeStorageUnconfirmed as exc:
+            logger.warning(
+                "Scoring resume_id=%s without its PDF: storage not confirmed (%s)",
+                resume_id,
+                exc.code,
+            )
+        except StorageError as exc:
+            logger.warning("Could not load stored PDF for resume_id=%s: %s", resume_id, exc)
 
     scoring = score_resume(
         raw_text=raw_text,

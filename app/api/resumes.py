@@ -47,8 +47,31 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/resumes", tags=["resumes"])
 
-_ALLOWED_CONTENT_TYPES = {"application/pdf"}
+#: Phase M2: DOCX joins PDF as a supported resume format. Both the client-supplied
+#: Content-Type and the magic-byte sniff below are necessary but not sufficient on their own --
+#: see _sniff_file_format, which is what actually decides what gets parsed, and why: a DOCX is
+#: a ZIP, and a renamed ZIP that is not a Word document shares the same four magic bytes.
+_ALLOWED_CONTENT_TYPES = {
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 _MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10MB
+_DOCX_MAGIC = b"PK\x03\x04"
+
+
+def _sniff_file_format(file_bytes: bytes) -> Optional[str]:
+    """Decide "pdf" or "docx" from the upload's actual bytes -- never from the client-supplied
+    Content-Type header or filename, both of which are attacker-controlled. Returns None for
+    anything else, including a plain ZIP that happens to share DOCX's magic number: that
+    ambiguity is deliberately left for resume_docx_parsing's own structural checks ([Content_
+    Types].xml declaring a WordprocessingML main document) to resolve, since this sniff has
+    nothing more than four bytes to go on.
+    """
+    if file_bytes.startswith(b"%PDF-"):
+        return "pdf"
+    if file_bytes.startswith(_DOCX_MAGIC):
+        return "docx"
+    return None
 
 
 @router.post("", response_model=ResumeUploadResponse, status_code=status.HTTP_201_CREATED)
@@ -65,28 +88,31 @@ async def upload_resume(
     if file.content_type not in _ALLOWED_CONTENT_TYPES:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Only PDF uploads are supported",
+            detail="Only PDF or DOCX uploads are supported",
         )
 
     file_bytes = await read_upload_limited(file, _MAX_UPLOAD_BYTES, "File too large (max 10MB)")
 
     # The Content-Type check above only looked at a client-supplied header, which any client
-    # can set to anything -- this checks the actual bytes. Deliberately just the PDF magic
-    # number (not a deeper structural/malware scan, which would need libmagic or an external
-    # scanning service -- out of scope here, see README's security-hardening entry).
-    if not file_bytes.startswith(b"%PDF-"):
+    # can set to anything -- this checks the actual bytes. Deliberately just the magic number
+    # (not a deeper structural/malware scan, which would need libmagic or an external scanning
+    # service -- out of scope here, see README's security-hardening entry); a DOCX's own
+    # package structure is checked more deeply than this, later, by resume_docx_parsing.
+    file_format = _sniff_file_format(file_bytes)
+    if file_format is None:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="File does not look like a valid PDF",
+            detail="File does not look like a valid PDF or DOCX document",
         )
 
     profile = get_or_create_profile(db, current_user)
+    default_filename = f"resume.{file_format}"
 
     async def perform() -> tuple[object, int]:
         try:
-            # process_resume_upload does blocking PDF parsing + a blocking AI call; this route
-            # is async (needed for `await file.read()`), and an async route runs directly on
-            # the event loop rather than being auto-threadpooled the way a plain `def` route
+            # process_resume_upload does blocking PDF/DOCX parsing + a blocking AI call; this
+            # route is async (needed for `await file.read()`), and an async route runs directly
+            # on the event loop rather than being auto-threadpooled the way a plain `def` route
             # is -- see the identical fix in app/api/interviews.py's submit_audio_answer for
             # the full explanation (found via live testing: a concurrent request froze while
             # this ran uncovered).
@@ -94,10 +120,11 @@ async def upload_resume(
                 process_resume_upload,
                 db,
                 profile.id,
-                file.filename or "resume.pdf",
+                file.filename or default_filename,
                 file_bytes,
                 ai_provider,
                 storage,
+                file_format=file_format,
             )
         except ResumeProcessingError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
@@ -131,7 +158,7 @@ async def upload_resume(
             operation="resume.upload",
             idempotency_key=idempotency_key,
             params={
-                "filename": file.filename or "resume.pdf",
+                "filename": file.filename or default_filename,
                 "body": idempotency.body_digest(file_bytes),
             },
             perform=perform,
@@ -190,7 +217,7 @@ def get_resume_file_endpoint(
     db: Session = Depends(get_db),
     storage: StorageProvider = Depends(get_storage_provider),
 ) -> Response:
-    """Stream back the student's own uploaded PDF so the app can preview it.
+    """Stream back the student's own uploaded resume (PDF or DOCX) so the app can preview it.
 
     Deliberately NOT a redirect to a storage URL: a pre-signed S3 link would be a bearer
     credential of its own, valid for anyone who obtained it for as long as it lived. Serving the
@@ -218,14 +245,14 @@ def get_resume_file_endpoint(
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
 
-    data, filename = result
+    data, filename, media_type = result
     # Strip anything that could break out of the quoted header value or inject a second header.
     _UNSAFE_IN_HEADER = '"\\;\r\n'
     safe_name = "".join(ch for ch in filename if ch.isprintable() and ch not in _UNSAFE_IN_HEADER)[:120]
     safe_name = safe_name or "resume.pdf"
     return Response(
         content=data,
-        media_type="application/pdf",
+        media_type=media_type,
         headers={
             "Content-Disposition": f'inline; filename="{safe_name}"',
             # A resume is personal data -- keep it out of shared caches entirely.
