@@ -1,7 +1,7 @@
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -12,6 +12,12 @@ from app.api.idempotency_errors import idempotency_http_error
 from app.api.upload_utils import read_upload_limited
 from app.core.rate_limit import limiter
 from app.models.user import User
+from app.schemas.ats_intelligence import (
+    AtsIntelligenceAnalysisRead,
+    AtsIntelligenceComparisonRead,
+    AtsIntelligenceListItemRead,
+    CreateAtsIntelligenceRequest,
+)
 from app.schemas.job import (
     GeneratePreparationPlanRequest,
     JobDescriptionListItem,
@@ -22,6 +28,13 @@ from app.schemas.job import (
     RequirementRead,
 )
 from app.services import idempotency
+from app.services.ats_intelligence_service import (
+    ResumeNotAnalyzedError,
+    compare_job_resume_analyses,
+    create_job_resume_analysis,
+    get_job_resume_analysis,
+    list_job_resume_analyses,
+)
 from app.services.jd_service import (
     PREPARATION_PLAN_OPERATION,
     JobDescriptionInUseError,
@@ -37,6 +50,7 @@ from app.services.matching_service import match_resume_to_job, read_match
 from app.services.profile_service import get_or_create_profile
 from app.services.resume_service import ResumeProcessingError
 from app.services.skill_matching import NoResumeAnalysisError
+from app.storage.provider import StorageProvider, get_storage_provider
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +363,100 @@ def read_preparation_plan(
     result = get_preparation_plan(db, jd_id, profile.id)
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No preparation plan found")
+    return result
+
+
+@router.post(
+    "/{jd_id}/ats-intelligence",
+    response_model=AtsIntelligenceAnalysisRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_ats_intelligence_analysis(
+    jd_id: int,
+    payload: CreateAtsIntelligenceRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageProvider = Depends(get_storage_provider),
+) -> AtsIntelligenceAnalysisRead:
+    """Unlike POST /{jd_id}/match, this is deliberately NOT collapsed onto one result per
+    (jd_id, resume_id): Feature H's "update your resume, run a new analysis" must always be
+    allowed to produce a new row. Idempotency-Key here only protects against the same
+    request being retransmitted (e.g. a client-side retry on a dropped response), via
+    request-identity dedupe -- a second, deliberate click with no shared key always analyses
+    fresh.
+    """
+    profile = get_or_create_profile(db, current_user)
+
+    def perform() -> tuple[AtsIntelligenceAnalysisRead, int]:
+        try:
+            result = create_job_resume_analysis(
+                db, profile_id=profile.id, jd_id=jd_id, resume_id=payload.resume_id, storage=storage
+            )
+        except ResumeNotAnalyzedError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        if result is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail="Job description or resume not found")
+        return result, result.id
+
+    try:
+        return idempotency.run_once(
+            db,
+            profile.id,
+            operation="jd.ats_intelligence",
+            idempotency_key=idempotency_key,
+            params={"jd_id": jd_id, "resume_id": payload.resume_id},
+            perform=perform,
+            read_back=lambda rid: get_job_resume_analysis(db, rid, profile.id),
+            result_kind="job_resume_analysis",
+        )
+    except idempotency.IdempotencyError as exc:
+        raise idempotency_http_error(exc, logger, "jd.ats_intelligence")
+
+
+@router.get("/{jd_id}/ats-intelligence", response_model=list[AtsIntelligenceListItemRead])
+def list_ats_intelligence_analyses(
+    jd_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[AtsIntelligenceListItemRead]:
+    profile = get_or_create_profile(db, current_user)
+    result = list_job_resume_analyses(db, jd_id, profile.id)
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job description not found")
+    return result
+
+
+@router.get("/{jd_id}/ats-intelligence/compare", response_model=AtsIntelligenceComparisonRead)
+def compare_ats_intelligence_analyses(
+    jd_id: int,
+    from_id: int = Query(..., alias="from"),
+    to_id: int = Query(..., alias="to"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AtsIntelligenceComparisonRead:
+    """Registered ahead of GET /{jd_id}/ats-intelligence/{analysis_id} so "compare" is never
+    swallowed by that route as a (non-numeric, and so already-rejected) analysis_id."""
+    profile = get_or_create_profile(db, current_user)
+    result = compare_job_resume_analyses(db, jd_id, profile.id, from_id=from_id, to_id=to_id)
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail="One or both analyses were not found for this job description")
+    return result
+
+
+@router.get("/{jd_id}/ats-intelligence/{analysis_id}", response_model=AtsIntelligenceAnalysisRead)
+def get_ats_intelligence_analysis(
+    jd_id: int,
+    analysis_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AtsIntelligenceAnalysisRead:
+    profile = get_or_create_profile(db, current_user)
+    result = get_job_resume_analysis(db, analysis_id, profile.id)
+    if result is None or result.jd_id != jd_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis not found")
     return result
 
 

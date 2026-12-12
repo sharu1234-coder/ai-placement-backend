@@ -14,8 +14,16 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel
 
-from app.services.requirement_matching import MatchState
 from app.services.recommendation_priority import RecommendationPriority
+from app.services.requirement_matching import MatchState
+
+
+class CreateAtsIntelligenceRequest(BaseModel):
+    """resume_id is always explicit, never inferred as "the latest resume" -- the point of
+    this endpoint is that every analysis names exactly the resume version it was run
+    against, so a later before/after comparison is comparing what it says it is."""
+
+    resume_id: int
 
 
 class RequirementMatchRead(BaseModel):
@@ -32,6 +40,8 @@ class RequirementMatchRead(BaseModel):
 
 class DateIntelligenceEntryRead(BaseModel):
     entry_index: int
+    source_type: Literal["experience", "education"]
+    label: str
     raw_text: Optional[str]
     normalized_start: Optional[str]
     normalized_end: Optional[str]

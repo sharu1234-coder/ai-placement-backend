@@ -78,7 +78,8 @@ def test_full_analysis_snapshot_round_trips_through_json():
         requirement_matches=[_requirement_match()],
         date_intelligence=[
             DateIntelligenceEntryRead(
-                entry_index=0, raw_text="Jan 2022 - Present", normalized_start="2022-01",
+                entry_index=0, source_type="experience", label="Intern at Acme Corp",
+                raw_text="Jan 2022 - Present", normalized_start="2022-01",
                 normalized_end=None, is_current=True, status="ok", notes="",
             )
         ],
