@@ -153,7 +153,15 @@ jobs:
     # failing test name -- which is exactly how the first full PostgreSQL run of this suite
     # behaved locally. tests/conftest.py now sets lock_timeout so that surfaces as a failure
     # instead; this is the outer backstop for anything it does not cover.
-    timeout-minutes: 30
+    #
+    # Raised from 30 to 45 when Phase M2 (DOCX resume ingestion) landed: run 48967056087 showed
+    # the suite itself finishing cleanly at "1618 passed, 2 skipped" in 1719s (28m39s), but the
+    # job was still marked cancelled because process teardown pushed the wall clock past the old
+    # 30-minute ceiling. That ceiling exists to catch a genuinely hung lock wait (above), not to
+    # budget legitimate suite growth -- a real hang stalls with no output for the rest of the
+    # window regardless of which number this is, so 45 keeps the backstop while leaving headroom
+    # for the suite to keep growing before this needs touching again.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
