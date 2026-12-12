@@ -171,6 +171,48 @@ class TestExtractDocxDocument:
             _extract(data, max_entry_uncompressed_bytes=1000, max_total_uncompressed_bytes=1_000_000)
         assert exc_info.value.max_bytes == 1000
 
+    def test_a_lied_declared_size_is_refused_as_a_corrupt_archive_not_a_size_overflow(self):
+        """word/document.xml declares a 10-byte file_size but its real compressed stream still
+        decompresses to 3000 bytes. CPython's `zipfile.ZipExtFile.read()` truncates its output
+        to the entry's declared `file_size` and then checks the CRC-32 of that truncated
+        output against the entry's real CRC -- a declared/actual mismatch of any size fails
+        that check with `zipfile.BadZipFile`, before `_CumulativeByteBudget` or any size cap
+        ever gets a say. This proves that mismatch surfaces as this module's own
+        `ResumeDocxParsingError`, not a raw zipfile exception leaking past its contract."""
+        data = dh.make_docx_that_lies_about_its_document_part_size(
+            actual_size=3000, declared_size=10
+        )
+        with pytest.raises(ResumeDocxParsingError) as exc_info:
+            _extract(data, max_total_uncompressed_bytes=1_000_000, max_entry_uncompressed_bytes=1_000_000)
+        assert str(exc_info.value) == "Could not read DOCX."
+
+    def test_a_lie_about_declared_size_is_refused_even_when_the_real_size_is_tiny(self):
+        """The same CRC-mismatch refusal as above, but with an honestly-small actual size --
+        proving the mismatch itself (not the magnitude of the lie) is what gets refused.
+        There is no declared/actual mismatch, however small, that this parser's direct call
+        path lets through as a successful extraction."""
+        data = dh.make_docx_that_lies_about_its_document_part_size(actual_size=50, declared_size=5)
+        with pytest.raises(ResumeDocxParsingError) as exc_info:
+            _extract(data, max_total_uncompressed_bytes=1_000_000, max_entry_uncompressed_bytes=1_000_000)
+        assert str(exc_info.value) == "Could not read DOCX."
+
+    def test_cumulative_byte_budget_charges_across_calls_and_trips_on_the_running_total(self):
+        """Direct, white-box test of `_CumulativeByteBudget` itself -- the shared running
+        total `_read_entry_bounded` charges on every actual byte the decompressor yields,
+        across every entry read in one parse. A ZIP's own declared `file_size` per entry can
+        never be trusted past `zipfile`'s own CRC check (see the two tests above), so this is
+        exercised directly rather than through a crafted archive."""
+        from app.services.resume_docx_parsing import _CumulativeByteBudget
+
+        budget = _CumulativeByteBudget(max_bytes=1000)
+        budget.charge(400)
+        budget.charge(400)
+        assert budget._total == 800
+
+        with pytest.raises(ResumeDocxArchiveTooLarge) as exc_info:
+            budget.charge(300)
+        assert exc_info.value.max_bytes == 1000
+
     def test_the_text_limit_is_checked_while_accumulating_not_once_at_the_end(self):
         """Fifty list items comfortably exceed a 20-character cap after the first couple --
         if the check only ran on the fully joined string, this would still raise, but the

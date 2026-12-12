@@ -296,6 +296,60 @@ def make_docx_with_encrypted_entry() -> bytes:
     return _patch_entry_flag_bits(docx_bytes, "word/document.xml")
 
 
+def _patch_entry_uncompressed_size(zip_bytes: bytes, target_name: str, declared_size: int) -> bytes:
+    """Overwrite the declared "uncompressed size" field on exactly the named entry's local
+    file header and central directory record, leaving its compressed data stream (and CRC)
+    untouched -- so the entry's real compressed bytes and CRC-32 still match its true, larger
+    size, but its declared `file_size` metadata lies about that. CPython's own
+    `zipfile.ZipExtFile.read()` truncates its output to the declared size and then checks the
+    truncated output's CRC-32 against the entry's real one, so this lie is caught as a
+    CRC-32 mismatch (`zipfile.BadZipFile`) rather than silently returned as extra bytes."""
+    raw = bytearray(zip_bytes)
+    target = target_name.encode("utf-8")
+
+    idx = 0
+    while True:
+        idx = raw.find(b"PK\x03\x04", idx)
+        if idx == -1:
+            break
+        name_len = struct.unpack_from("<H", raw, idx + 26)[0]
+        extra_len = struct.unpack_from("<H", raw, idx + 28)[0]
+        name = bytes(raw[idx + 30 : idx + 30 + name_len])
+        if name == target:
+            struct.pack_into("<I", raw, idx + 22, declared_size)
+        idx += 30 + name_len + extra_len
+
+    idx = 0
+    while True:
+        idx = raw.find(b"PK\x01\x02", idx)
+        if idx == -1:
+            break
+        name_len = struct.unpack_from("<H", raw, idx + 28)[0]
+        extra_len = struct.unpack_from("<H", raw, idx + 30)[0]
+        comment_len = struct.unpack_from("<H", raw, idx + 32)[0]
+        name = bytes(raw[idx + 46 : idx + 46 + name_len])
+        if name == target:
+            struct.pack_into("<I", raw, idx + 24, declared_size)
+        idx += 46 + name_len + extra_len + comment_len
+
+    return bytes(raw)
+
+
+def make_docx_that_lies_about_its_document_part_size(
+    *, actual_size: int, declared_size: int
+) -> bytes:
+    """word/document.xml's real compressed stream genuinely decompresses to `actual_size`
+    bytes of real paragraph text -- but its declared `file_size`, patched in both the local
+    header and the central directory, lies that it is only `declared_size` bytes.
+    `declared_total`'s central-directory pre-flight sees only the lie and sails through, but
+    `zipfile.ZipExtFile.read()` truncates its output to the declared size and then fails that
+    truncated output's CRC-32 check against the entry's real CRC -- so any declared/actual
+    mismatch here is refused as a corrupt archive, not silently read past its declared size."""
+    payload = "A" * actual_size
+    docx_bytes = _build_docx(f"<w:p><w:r><w:t>{payload}</w:t></w:r></w:p>")
+    return _patch_entry_uncompressed_size(docx_bytes, "word/document.xml", declared_size)
+
+
 def make_docx_with_oversized_decoy_entries(
     *, entry_bytes: int, entry_count: int
 ) -> bytes:

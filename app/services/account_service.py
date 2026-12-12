@@ -30,6 +30,7 @@ from app.models.job_listing import JobListing
 from app.models.job_listing_match import JobListingMatch
 from app.models.job_match import JobMatch
 from app.models.job_preparation_plan import JobPreparationPlan
+from app.models.job_resume_analysis import JobResumeAnalysis
 from app.models.job_saved_search import JobSavedSearch
 from app.models.job_search_profile import JobSearchProfile
 from app.models.mission import Mission
@@ -128,6 +129,12 @@ def delete_account(db: Session, user: User, storage: StorageProvider) -> None:
             ResumeAnalysis.resume_id.in_(db.query(Resume.id).filter(Resume.profile_id == pid))
         ).delete(synchronize_session=False)
         db.query(ResumeAtsCheck).filter(ResumeAtsCheck.profile_id == pid).delete(synchronize_session=False)
+        # M3 ATS Intelligence history (app/models/job_resume_analysis.py). Its jd_id/resume_id
+        # FKs are nullable ON DELETE SET NULL (it survives its source JD/resume being deleted,
+        # by design -- see that model's docstring), but profile_id itself is NOT NULL, so it
+        # must be hard-deleted here rather than left to cascade; nothing else references this
+        # table, so it can go anywhere in the leaves section.
+        db.query(JobResumeAnalysis).filter(JobResumeAnalysis.profile_id == pid).delete(synchronize_session=False)
         # R1.4's occupancy cache (app/models/resume_slot_claim.py). Carries its own profile_id,
         # so no subquery through Resume is needed, and it must go before Resume itself below --
         # its resume_id FK is enforced, not nullable-by-convention-only.
