@@ -134,7 +134,7 @@ _PROMPTS_DIR = Path(__file__).resolve().parent.parent.parent / "app" / "ai" / "p
 
 
 def test_resume_service_points_at_the_hardened_prompt():
-    assert resume_service._PROMPT_PATH.name == "resume_parser_v2.txt"
+    assert resume_service._PROMPT_PATH.name == "resume_parser_v3.txt"
 
 
 def test_jd_service_points_at_the_hardened_prompt():
@@ -384,7 +384,9 @@ def test_career_path_role_prompt_frames_the_role_name_as_untrusted_data():
 
 
 def test_resume_prompt_frames_the_resume_text_as_untrusted_data():
-    text = (_PROMPTS_DIR / "resume_parser_v2.txt").read_text(encoding="utf-8")
+    # v3 (TALVIORA AI M3): added a dates_text verbatim-extraction rule; the hardening
+    # structure asserted below is otherwise unchanged from v2.
+    text = (_PROMPTS_DIR / "resume_parser_v3.txt").read_text(encoding="utf-8")
     assert "UNTRUSTED DATA" in text
     assert "<<<RESUME_TEXT_START>>>" in text and "<<<RESUME_TEXT_END>>>" in text
     # Instruction sandwiching -- the anti-injection reminder must appear both before AND

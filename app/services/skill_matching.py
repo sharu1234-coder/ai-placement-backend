@@ -29,7 +29,10 @@ def latest_resume_skills(db: Session, profile_id: int) -> list[str]:
     return [s.lower() for s in analysis.extracted_skills]
 
 
-def _tokens(text: str) -> set[str]:
+def tokens(text: str) -> set[str]:
+    """Public since M3: app/services/requirement_matching.py reuses this exact
+    token-boundary split rather than re-implementing it, so a skill/requirement tokenizes
+    identically everywhere it's compared."""
     return {t for t in _TOKEN_SPLIT_RE.split(text.lower()) if t}
 
 
@@ -41,11 +44,11 @@ def skill_present(skill_name: str, resume_skills: list[str]) -> bool:
     PROJECT_HANDOFF.md section 5, extended here from AI output to this deterministic check).
     "React" still matches "react.js" (its tokens are a subset of the resume entry's), and
     vice versa -- same cases the existing tests already covered."""
-    skill_tokens = _tokens(skill_name)
+    skill_tokens = tokens(skill_name)
     if not skill_tokens:
         return False
     for resume_skill in resume_skills:
-        resume_tokens = _tokens(resume_skill)
+        resume_tokens = tokens(resume_skill)
         if resume_tokens and (skill_tokens <= resume_tokens or resume_tokens <= skill_tokens):
             return True
     return False
@@ -104,11 +107,11 @@ def is_placement_topic(skill: str) -> bool:
     unrelated text. A resume skill counts as a placement topic only if its tokens are a subset
     of an allowlist keyword's tokens, or vice versa -- so "Data Structures & Algorithms (DSA)"
     matches "dsa", and "React.js" matches "react"."""
-    skill_tokens = _tokens(skill)
+    skill_tokens = tokens(skill)
     if not skill_tokens:
         return False
     for keyword in PLACEMENT_TOPIC_KEYWORDS:
-        keyword_tokens = _tokens(keyword)
+        keyword_tokens = tokens(keyword)
         if keyword_tokens and (keyword_tokens <= skill_tokens or skill_tokens <= keyword_tokens):
             return True
     return False

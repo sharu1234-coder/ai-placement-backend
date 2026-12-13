@@ -14,7 +14,7 @@ cannot survive validation no matter what the model returns.
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -85,6 +85,23 @@ class GroundedGap:
 class GroundedProjectMatch:
     requirement: str
     project: ResumeProject
+
+
+@dataclass
+class GroundedRecommendation:
+    """One already-finalized, non-MATCHED TALVIORA AI M3 ATS Intelligence recommendation the
+    AI may write one grounded insight sentence about. Every field here -- match_state,
+    importance, resume_evidence -- was fixed by requirement_matching.evaluate_requirement
+    before this dataclass exists; the AI's insight is pure additional prose, attached by id,
+    and can never move any of them. See ground_recommendation_insights below for what makes
+    attaching that prose safe."""
+
+    id: str
+    requirement_value: str
+    category: str
+    importance: str
+    match_state: str
+    resume_evidence: List[str]
 
 
 def collect_resume_facts(db: Session, profile_id: int) -> ResumeFacts:
@@ -275,6 +292,19 @@ def render_project_context(matches: List[GroundedProjectMatch]) -> str:
     )
 
 
+def render_recommendation_context(recommendations: List[GroundedRecommendation]) -> str:
+    if not recommendations:
+        return "none"
+    lines = []
+    for rec in recommendations:
+        evidence = "; ".join(rec.resume_evidence) if rec.resume_evidence else "none found"
+        lines.append(
+            f'- id {rec.id}: "{rec.requirement_value}" ({rec.category}, {rec.importance}), '
+            f"current status {rec.match_state}, resume evidence found: {evidence}"
+        )
+    return "\n".join(lines)
+
+
 # The exact phrase jd_preparation_plan_v4.txt instructs the model to use when the resume says
 # nothing about an area. Compared case-insensitively and ignoring trailing punctuation, because
 # the sentence is the contract, not its typography.
@@ -402,5 +432,83 @@ def ground_resume_recommendations(
             continue
 
         kept.append(item)
+
+    return kept
+
+
+# The one highest-stakes failure mode an ATS Intelligence insight could produce: asserting the
+# candidate already has a requirement that requirement_matching.evaluate_requirement did NOT
+# find as a confirmed match. Deliberately blunt, same doctrine as ground_resume_recommendations'
+# rule 1 above -- any trip of this drops the insight outright, even if the actual phrasing might
+# have been fine, because telling honest caution from a genuine overclaim by reading the model's
+# prose for intent is exactly what grounding exists to avoid relying on.
+_POSSESSION_CLAIM_RE = re.compile(
+    r"\byou (?:already |currently )?(?:have|possess|demonstrate|show|hold)\b", re.IGNORECASE
+)
+
+
+def ground_recommendation_insights(
+    facts: ResumeFacts,
+    recommendations: List[GroundedRecommendation],
+    written_items: List,
+) -> Dict[str, str]:
+    """Validate and key AI-written insight sentences for TALVIORA AI M3 ATS Intelligence
+    recommendations.
+
+    Unlike ground_resume_recommendations above (which validates an AI-INVENTED list with no
+    key to check against), every id here is fixed before the AI runs -- the only question is
+    whether its prose about that id is safe to keep. Three checks, in order:
+
+      1. The id must name a recommendation this call actually asked about. An unrecognised id
+         cannot be attached to anything and is dropped.
+      2. The insight must be grounded: it has to mention at least one real resume fact (a
+         skill, a flagged section, or a project's own title/stack/description) -- otherwise
+         it is a claim about the resume this module cannot corroborate, the same rule
+         ground_resume_recommendations applies to current_fact. An untraceable number is
+         dropped for the same reason.
+      3. The insight must not claim the candidate already has/demonstrates/possesses the
+         requirement for a non-MATCHED recommendation (see _POSSESSION_CLAIM_RE above).
+
+    Returns {id: insight}; an id with no surviving insight is simply absent, and the caller
+    renders whatever deterministic text already exists -- this function is purely additive,
+    and its output being incomplete, or even empty, changes nothing about the recommendation
+    itself, which is why a failed or empty AI call never blocks analysis creation.
+    """
+    by_id = {rec.id: rec for rec in recommendations}
+    vocabulary = _fact_vocabulary(facts)
+    supported_numbers = _numbers_the_resume_supports(facts)
+
+    kept: Dict[str, str] = {}
+    for item in written_items:
+        rec = by_id.get(item.id)
+        if rec is None:
+            logger.info("Dropped an ATS insight for an id this call never asked about")
+            continue
+
+        insight = (item.insight or "").strip()
+        if not insight:
+            continue
+
+        if not any(skill_present(phrase, [insight]) for phrase in vocabulary):
+            logger.info("Dropped an ATS insight whose text matched no known resume fact")
+            continue
+
+        invented_number = next(
+            (
+                number
+                for number in _NUMBER_RE.findall(insight)
+                if number not in supported_numbers and float(number) > _UNCLAIMED_NUMBER_CEILING
+            ),
+            None,
+        )
+        if invented_number is not None:
+            logger.info("Dropped an ATS insight carrying a metric the resume does not support")
+            continue
+
+        if rec.match_state != "MATCHED" and _POSSESSION_CLAIM_RE.search(insight):
+            logger.info("Dropped an ATS insight that claimed possession of a non-matched requirement")
+            continue
+
+        kept[item.id] = insight
 
     return kept

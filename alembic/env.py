@@ -38,6 +38,7 @@ from app.models.job_alert import JobAlert, JobAlertDelivery  # noqa: F401
 from app.models.job_listing import JobListing  # noqa: F401
 from app.models.job_listing_match import JobListingMatch  # noqa: F401
 from app.models.job_match import JobMatch  # noqa: F401
+from app.models.job_resume_analysis import JobResumeAnalysis  # noqa: F401
 from app.models.job_preparation_plan import JobPreparationPlan  # noqa: F401
 from app.models.job_saved_search import JobSavedSearch  # noqa: F401
 from app.models.job_search_profile import JobSearchProfile  # noqa: F401

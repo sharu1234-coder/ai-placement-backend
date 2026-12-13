@@ -164,10 +164,42 @@ def _validate_entry_name(name: str) -> bool:
     return ".." not in name.split("/")
 
 
-def _read_entry_bounded(zf: "zipfile.ZipFile", name: str, *, max_bytes: int) -> bytes:
+class _CumulativeByteBudget:
+    """Tracks actual decompressed bytes read across *every* entry actually read during one
+    parse -- the real-bytes counterpart to `declared_total` in `_inspect_and_read_document_xml`
+    below, which only ever sums the ZIP's own declared `file_size` field as a cheap pre-flight.
+    CPython's `zipfile.ZipExtFile.read()` already refuses to deliver more bytes than an entry's
+    declared `file_size` (it truncates its output and fails the truncated output's CRC-32
+    check), so a lied-small `file_size` cannot itself smuggle extra bytes past `declared_total`
+    today. This class is defense-in-depth that makes this module's own documented guarantee --
+    "never trusted from the ZIP's own declared file_size" -- true by this module's own
+    accounting rather than true only incidentally via an undocumented zipfile implementation
+    detail: it charges what the decompressor actually yields, one shared running total across
+    every `_read_entry_bounded` call in a single parse, never reset between entries and never
+    double-counting a byte, so it stays correct even if a future change reads additional
+    entries or the pre-flight loop itself is ever altered."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._total = 0
+
+    def charge(self, n: int) -> None:
+        self._total += n
+        if self._total > self._max_bytes:
+            raise ResumeDocxArchiveTooLarge(self._max_bytes)
+
+
+def _read_entry_bounded(
+    zf: "zipfile.ZipFile",
+    name: str,
+    *,
+    max_bytes: int,
+    cumulative: "_CumulativeByteBudget",
+) -> bytes:
     """Read one entry's decompressed bytes, aborting the moment the running total -- counted
     from what the decompressor actually yields, never from the entry's declared size -- would
-    exceed `max_bytes`."""
+    exceed `max_bytes` for this entry, or [cumulative] would exceed the archive-wide budget
+    across every entry read so far in this parse."""
     chunks: list[bytes] = []
     total = 0
     try:
@@ -179,12 +211,22 @@ def _read_entry_bounded(zf: "zipfile.ZipFile", name: str, *, max_bytes: int) -> 
                 total += len(chunk)
                 if total > max_bytes:
                     raise ResumeDocxEntryTooLarge(max_bytes)
+                cumulative.charge(len(chunk))
                 chunks.append(chunk)
     except RuntimeError as exc:
         # zipfile raises plain RuntimeError for an entry that turns out to need a password --
         # unreachable in normal operation since the flag_bits check below runs first for every
         # entry, kept as defense in depth rather than letting it surface as an unhandled error.
         raise ResumeDocxEncrypted() from exc
+    except zipfile.BadZipFile as exc:
+        # zipfile's own ZipExtFile truncates what .read() can ever return to the entry's
+        # declared file_size (it tracks remaining output against that field directly, not
+        # against the compressed stream's real end), and raises this -- not ResumeDocxEntryTooLarge
+        # or anything of ours -- the moment the CRC computed over what it actually decompressed
+        # disagrees with the central directory's recorded CRC, which is exactly what happens for
+        # a tampered or truncated entry. Without this, that raw zipfile type would escape every
+        # caller that catches ResumeDocxParsingError, on the direct (non-subprocess) call path.
+        raise ResumeDocxParsingError("Could not read DOCX.") from exc
     return b"".join(chunks)
 
 
@@ -233,13 +275,19 @@ def _inspect_and_read_document_xml(
     if _CONTENT_TYPES_PART not in seen_names or _DOCUMENT_PART not in seen_names:
         raise ResumeDocxNotAWordDocument()
 
+    # One budget, shared across both reads below, charged with actual decompressed bytes --
+    # not the `declared_total` above, which only ever sums the untrusted `file_size` field.
+    cumulative = _CumulativeByteBudget(max_total_uncompressed_bytes)
+
     content_types_bytes = _read_entry_bounded(
-        zf, _CONTENT_TYPES_PART, max_bytes=max_entry_uncompressed_bytes
+        zf, _CONTENT_TYPES_PART, max_bytes=max_entry_uncompressed_bytes, cumulative=cumulative
     )
     if not _declares_main_document(content_types_bytes):
         raise ResumeDocxNotAWordDocument()
 
-    return _read_entry_bounded(zf, _DOCUMENT_PART, max_bytes=max_entry_uncompressed_bytes)
+    return _read_entry_bounded(
+        zf, _DOCUMENT_PART, max_bytes=max_entry_uncompressed_bytes, cumulative=cumulative
+    )
 
 
 def _safe_xml_fromstring(data: bytes) -> ET.Element:
