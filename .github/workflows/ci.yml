@@ -239,6 +239,7 @@ jobs:
         run: >-
           pytest -q tests/api tests/unit/test_business_claim.py
           tests/unit/test_resume_slot_claims.py tests/unit/test_resume_slot_overflow.py
+          tests/unit/test_job_application_duplicate_claim.py
           --junitxml=reports/junit-postgres.xml
 
       # Both halves of the compatibility contract tests/unit/test_pg_client_args.py asserts: the
