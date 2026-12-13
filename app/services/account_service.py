@@ -2,6 +2,8 @@ import logging
 
 from sqlalchemy.orm import Session
 
+from app.models.application_interview import ApplicationInterview
+from app.models.application_reminder import ApplicationReminder
 from app.models.arena_attempt import ArenaAttempt
 from app.models.assessment import Assessment
 from app.models.assessment_blueprint import AssessmentBlueprint
@@ -13,6 +15,7 @@ from app.models.career_path_project import CareerPathProject
 from app.models.career_path_skill_item import CareerPathSkillItem
 from app.models.career_strategy_target import CareerStrategyTarget
 from app.models.certification import Certification
+from app.models.company import Company
 from app.models.conversation import Conversation, ConversationTurn
 from app.models.education import Education
 from app.models.evidence_state_snapshot import EvidenceStateSnapshot
@@ -24,6 +27,7 @@ from app.models.interview_answer import InterviewAnswer
 from app.models.interview_evaluation import InterviewEvaluation
 from app.models.interview_question import InterviewQuestion
 from app.models.job_alert import JobAlert, JobAlertDelivery
+from app.models.job_application import JobApplication, JobApplicationStatusEvent
 from app.models.job_description import JobDescription
 from app.models.job_hunt_usage import JobHuntUsage
 from app.models.job_listing import JobListing
@@ -34,6 +38,7 @@ from app.models.job_resume_analysis import JobResumeAnalysis
 from app.models.job_saved_search import JobSavedSearch
 from app.models.job_search_profile import JobSearchProfile
 from app.models.mission import Mission
+from app.models.next_action_dismissal import NextActionDismissal
 from app.models.notification_event import NotificationEvent
 from app.models.operation_claim import OperationClaim
 from app.models.password_reset_token import PasswordResetToken
@@ -52,6 +57,7 @@ from app.models.question_attempt import QuestionAttempt
 from app.models.readiness_snapshot import ReadinessSnapshot
 from app.models.recruiter_attack_session import RecruiterAttackSession
 from app.models.recruiter_attack_turn import RecruiterAttackTurn
+from app.models.recruiter_contact import RecruiterContact
 from app.models.requirement import Requirement
 from app.models.resume import Resume
 from app.models.resume_analysis import ResumeAnalysis
@@ -92,6 +98,10 @@ def delete_account(db: Session, user: User, storage: StorageProvider) -> None:
       - interviews, roadmaps, job_matches, job_preparation_plans, requirements, and
         assessment_blueprints all reference job_descriptions, so job_descriptions can only be
         deleted once every one of those is gone.
+      - job_applications (TALVIORA AI M4) has a plain FK to job_listings with no ondelete, so
+        it and its own children (application_interviews, application_reminders,
+        job_application_status_events) must be deleted before the manually entered
+        job_listings rows a few lines below.
     This matters for a real, constraint-enforcing database (Postgres) -- SQLite's default
     unenforced FKs would silently tolerate a wrong order, which is exactly how a wrong order
     here could go undetected until it hits production.
@@ -167,6 +177,40 @@ def delete_account(db: Session, user: User, storage: StorageProvider) -> None:
         db.query(EvidenceStateSnapshot).filter(EvidenceStateSnapshot.profile_id == pid).delete(
             synchronize_session=False
         )
+        # TALVIORA AI M4 Job Hunt OS. Additive and separate from the Job Hunt / SavedJob block
+        # below (app/models/job_application.py's class docstring) -- but it must run first:
+        # job_applications.job_listing_id is a plain FK with no ondelete, mirroring
+        # saved_jobs.listing_id, so a manually entered listing a student applied to would
+        # otherwise fail to delete under real foreign keys when the JobListing row itself is
+        # removed a few lines below.
+        #
+        # application_interviews and application_reminders carry profile_id directly
+        # (denormalized, the same reasoning job_alert_deliveries denormalizes it), so each is
+        # deleted by that filter alone, before job_applications. job_application_status_events
+        # has no profile_id of its own and goes through the job_applications subquery instead.
+        db.query(ApplicationInterview).filter(ApplicationInterview.profile_id == pid).delete(
+            synchronize_session=False
+        )
+        db.query(ApplicationReminder).filter(ApplicationReminder.profile_id == pid).delete(
+            synchronize_session=False
+        )
+        db.query(JobApplicationStatusEvent).filter(
+            JobApplicationStatusEvent.job_application_id.in_(
+                db.query(JobApplication.id).filter(JobApplication.profile_id == pid)
+            )
+        ).delete(synchronize_session=False)
+        db.query(JobApplication).filter(JobApplication.profile_id == pid).delete(synchronize_session=False)
+        # recruiter_contacts.company_id and job_applications.company_id (already gone above)
+        # are both SET NULL, so companies and recruiter_contacts have no ordering requirement
+        # of their own beyond preceding the profile row at the end of this function.
+        db.query(RecruiterContact).filter(RecruiterContact.profile_id == pid).delete(synchronize_session=False)
+        db.query(Company).filter(Company.profile_id == pid).delete(synchronize_session=False)
+        # Next Actions dismissals (subject_id is not a real foreign key -- see that model's
+        # docstring), a pure leaf with no ordering requirement at all.
+        db.query(NextActionDismissal).filter(NextActionDismissal.profile_id == pid).delete(
+            synchronize_session=False
+        )
+
         # Job Hunt's profile-owned rows. All reference job_listings, which is deliberately NOT
         # deleted here: a listing is public provider content shared across every student who
         # searched, so removing it would delete another user's saved job. Nothing personal
