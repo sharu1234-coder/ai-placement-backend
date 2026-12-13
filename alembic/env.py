@@ -10,6 +10,8 @@ from app.database.alembic_url import set_sqlalchemy_url
 from app.database.base import Base
 
 # Imported for their side effect of registering tables with Base.metadata.
+from app.models.application_interview import ApplicationInterview  # noqa: F401
+from app.models.application_reminder import ApplicationReminder  # noqa: F401
 from app.models.arena_attempt import ArenaAttempt  # noqa: F401
 from app.models.assessment import Assessment  # noqa: F401
 from app.models.assessment_blueprint import AssessmentBlueprint  # noqa: F401
@@ -21,6 +23,7 @@ from app.models.career_path_project import CareerPathProject  # noqa: F401
 from app.models.career_path_skill_item import CareerPathSkillItem  # noqa: F401
 from app.models.career_strategy_target import CareerStrategyTarget  # noqa: F401
 from app.models.certification import Certification  # noqa: F401
+from app.models.company import Company  # noqa: F401
 from app.models.conversation import Conversation  # noqa: F401
 from app.models.deletion_job import DeletionJob  # noqa: F401
 from app.models.deletion_request import DeletionRequest  # noqa: F401
@@ -35,6 +38,7 @@ from app.models.interview_question import InterviewQuestion  # noqa: F401
 from app.models.job_description import JobDescription  # noqa: F401
 from app.models.job_hunt_usage import JobHuntUsage  # noqa: F401
 from app.models.job_alert import JobAlert, JobAlertDelivery  # noqa: F401
+from app.models.job_application import JobApplication, JobApplicationStatusEvent  # noqa: F401
 from app.models.job_listing import JobListing  # noqa: F401
 from app.models.job_listing_match import JobListingMatch  # noqa: F401
 from app.models.job_match import JobMatch  # noqa: F401
@@ -43,6 +47,7 @@ from app.models.job_preparation_plan import JobPreparationPlan  # noqa: F401
 from app.models.job_saved_search import JobSavedSearch  # noqa: F401
 from app.models.job_search_profile import JobSearchProfile  # noqa: F401
 from app.models.mission import Mission  # noqa: F401
+from app.models.next_action_dismissal import NextActionDismissal  # noqa: F401
 from app.models.notification_event import NotificationEvent  # noqa: F401
 from app.models.operation_claim import OperationClaim  # noqa: F401
 from app.models.password_reset_token import PasswordResetToken  # noqa: F401
@@ -65,6 +70,7 @@ from app.models.question_attempt import QuestionAttempt  # noqa: F401
 from app.models.readiness_snapshot import ReadinessSnapshot  # noqa: F401
 from app.models.recruiter_attack_session import RecruiterAttackSession  # noqa: F401
 from app.models.recruiter_attack_turn import RecruiterAttackTurn  # noqa: F401
+from app.models.recruiter_contact import RecruiterContact  # noqa: F401
 from app.models.requirement import Requirement  # noqa: F401
 from app.models.resume import Resume  # noqa: F401
 from app.models.resume_analysis import ResumeAnalysis  # noqa: F401
