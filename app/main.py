@@ -32,6 +32,7 @@ from app.api.coach import router as coach_router
 from app.api.conversations import router as conversations_router
 from app.api.deps import get_db
 from app.api.interviews import router as interviews_router
+from app.api.job_applications import companies_router, job_applications_router, recruiter_contacts_router
 from app.api.job_hunt import router as job_hunt_router
 from app.api.jobs import router as jobs_router
 from app.api.legal import router as legal_router
@@ -146,6 +147,9 @@ app.include_router(users_router, dependencies=_app_check_dep)
 app.include_router(resumes_router, dependencies=_app_check_dep)
 app.include_router(jobs_router, dependencies=_app_check_dep)
 app.include_router(job_hunt_router, dependencies=_app_check_dep)
+app.include_router(job_applications_router, dependencies=_app_check_dep)
+app.include_router(companies_router, dependencies=_app_check_dep)
+app.include_router(recruiter_contacts_router, dependencies=_app_check_dep)
 app.include_router(assessments_router, dependencies=_app_check_dep)
 app.include_router(interviews_router, dependencies=_app_check_dep)
 app.include_router(conversations_router, dependencies=_app_check_dep)
