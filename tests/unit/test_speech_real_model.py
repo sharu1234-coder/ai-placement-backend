@@ -120,11 +120,13 @@ class TestRealSynthesis:
     def test_repeated_synthesis_in_one_process_stays_non_silent(self):
         """Regression test for the post-merge CI flake this fix closes out.
 
-        `app/speech/pyttsx3_tts.py` now holds one strong reference to the process's engine
-        instead of asking pyttsx3's own weak-value cache every call -- the cache's GC-timing
-        nondeterminism was what let a later call in this exact class reuse a half-collected
-        driver and synthesise 0 bytes. A single pass already covers "does it work once"; this
-        is "does the second, third, ... call still work", which is what actually varied.
+        `app/speech/pyttsx3_tts.py` builds a fresh engine for every call, serialized by a
+        process-wide lock that also forces that engine's teardown (`del`-then-`gc.collect()`)
+        before the lock is released -- removing the dependency on pyttsx3's own weak-value
+        cache's GC-timing nondeterminism, which was what let a later call in this exact class
+        reuse a half-collected driver and synthesise 0 bytes. A single pass already covers
+        "does it work once"; this is "does the second, third, ... call still work", which is
+        what actually varied.
         """
         peaks = []
         for _ in range(6):
