@@ -19,11 +19,14 @@ rather than returning silence as if it were audio.
 
 from __future__ import annotations
 
+import gc
 import logging
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from app.core.voice_selection import (
     VoiceChoice,
@@ -43,6 +46,7 @@ from app.speech.contracts import (
     Speech,
     SpeechError,
     SpeechFailed,
+    SpeechTimeout,
     SpeechUnavailable,
     SynthesizeRequest,
     TextToSpeech,
@@ -50,6 +54,27 @@ from app.speech.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Deliberate engine lifecycle, not a shared singleton. A process-scoped, reused engine was
+# tried and rejected during this fix: on this project's own Windows/SAPI5 host, synthesising
+# twice with the *same* `Engine` object reliably hung inside the second `runAndWait()` --
+# reproduced directly, not inferred. pyttsx3's driver layer is not documented safe to re-enter
+# after a completed synthesis, so holding one engine forever trades an intermittent flake for a
+# deterministic hang on the very next call. That rules out reuse on every platform this project
+# can verify, not just the one that happened to be tested.
+#
+# A fresh engine per call (what this adapter already did) is safe sequentially -- confirmed with
+# Python's cyclic collector disabled, so this is not relying on the collector either. What
+# needed fixing was determinism, not reuse: `pyttsx3.init()` caches engines by driver name in a
+# `weakref.WeakValueDictionary`, so whether a later call received a genuinely fresh engine or a
+# still-alive, possibly half-used one depended on whether the previous engine's last reference
+# (ours, or a traceback holding this frame alive after a failure) had already been dropped --
+# unobservable and unenforced before this fix. `_native_lock` below removes the only path by
+# which two calls could ever be using a driver at once (`app/voice/turn_runtime.py` runs
+# synthesis via `asyncio.to_thread`, so overlapping voice turns really do call in from different
+# threads), and `_write_wav` forces the previous engine's teardown before releasing that lock,
+# so the next call never has to guess whether the one before it is really gone.
+_native_lock = threading.Lock()
 
 #: Measured on this host (Windows SAPI5): the driver writes 22.05 kHz mono 16-bit PCM WAV.
 #: Declared, not assumed -- and verified per call, because another host's driver may differ and
@@ -117,7 +142,7 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         logger.info("synthesising %d characters with %s", len(request.text), self.name)
 
         started = time.monotonic()
-        audio = self._write_wav(request.text, cancellation, request.voice)
+        audio = self._write_wav(request.text, cancellation, request.voice, deadline)
         latency = time.monotonic() - started
         deadline.raise_if_expired(self.name)
 
@@ -152,22 +177,43 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         )
 
     def _write_wav(
-        self, text: str, cancellation: CancellationToken, voice: Optional[str] = None
+        self,
+        text: str,
+        cancellation: CancellationToken,
+        voice: Optional[str] = None,
+        deadline: Optional[Deadline] = None,
     ) -> bytes:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
             path = handle.name
         try:
-            engine = self._start_engine(voice)
-            cancellation.raise_if_cancelled(self.name, "driving the speech engine")
-            try:
-                engine.save_to_file(text, path)
-                engine.runAndWait()
-                # Only now is the queued voice write real, so only now can it be checked.
-                self._confirm_voice(engine)
-            except SpeechError:
-                raise
-            except Exception as exc:
-                raise SpeechFailed(self.name, f"the speech driver failed while writing audio: {exc}") from exc
+            with self._locked_for(deadline):
+                # Engine access, voice selection, rate configuration, the native write, and
+                # voice confirmation all happen while holding the lock: every one of them
+                # drives a native driver (or, for an injected `engine_factory`, a test double
+                # standing in for one), and none of them is safe to interleave with another
+                # thread's turn.
+                engine = self._start_engine(voice)
+                cancellation.raise_if_cancelled(self.name, "driving the speech engine")
+                try:
+                    engine.save_to_file(text, path)
+                    engine.runAndWait()
+                    # Only now is the queued voice write real, so only now can it be checked.
+                    self._confirm_voice(engine)
+                except SpeechError:
+                    raise
+                except Exception as exc:
+                    raise SpeechFailed(self.name, f"the speech driver failed while writing audio: {exc}") from exc
+                finally:
+                    if self._engine_factory is None:
+                        # Force this engine's teardown now, while the lock is still held, so
+                        # the next call -- which may be waiting on this exact lock -- never has
+                        # to find out the hard way whether pyttsx3's cache still thinks this
+                        # engine is alive. `del` plus an explicit collection (proven necessary:
+                        # a plain scope exit leaves this to whichever reference, including a
+                        # traceback on the failure path above, drops last) is what actually
+                        # frees it deterministically, not just eventually.
+                        del engine
+                        gc.collect()
             # runAndWait blocks until the file is written, so a cancel observed here arrived
             # too late to stop the work. It still prevents the audio being returned, which is
             # what the caller asked for -- and the cost of that honesty is one wasted
@@ -179,6 +225,27 @@ class Pyttsx3TextToSpeech(TextToSpeech):
                 raise SpeechFailed(self.name, f"the driver wrote no output file: {exc}") from exc
         finally:
             Path(path).unlink(missing_ok=True)
+
+    @contextmanager
+    def _locked_for(self, deadline: Optional[Deadline]) -> Iterator[None]:
+        """Hold the process-wide native lock, without ever waiting past the request's budget.
+
+        A request with no deadline (none of this adapter's own callers omit one, but the
+        parameter is optional for callers outside this module) waits for the lock
+        unboundedly -- the same blocking contract `runAndWait` itself already has. Otherwise
+        the wait is capped at whatever budget remains, so contention turns into a typed
+        `SpeechTimeout` rather than a request that silently outlives the budget it was given.
+        """
+        if deadline is None:
+            _native_lock.acquire()
+        else:
+            remaining = deadline.budget_seconds - deadline.elapsed_seconds
+            if remaining <= 0 or not _native_lock.acquire(timeout=remaining):
+                raise SpeechTimeout(self.name, deadline.elapsed_seconds, deadline.budget_seconds)
+        try:
+            yield
+        finally:
+            _native_lock.release()
 
     @staticmethod
     def _default_engine() -> Any:
