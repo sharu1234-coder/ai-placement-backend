@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
+from app.speech import pyttsx3_tts as pyttsx3_tts_module
 from app.speech.audio import write_wav
 from app.speech.contracts import (
     REALTIME_PCM16,
@@ -32,7 +33,6 @@ from app.speech.contracts import (
     UnsupportedLanguage,
 )
 from app.speech.faster_whisper_stt import FasterWhisperSpeechToText
-from app.speech import pyttsx3_tts as pyttsx3_tts_module
 from app.speech.pyttsx3_tts import Pyttsx3TextToSpeech
 
 SPOKEN = "my greatest weakness is that I over-prepare for interviews"
