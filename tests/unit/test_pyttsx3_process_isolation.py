@@ -180,6 +180,83 @@ class TestResourceCleanup:
             provider.synthesize(SynthesizeRequest(text="hello"))
         assert multiprocessing.active_children() == []
 
+    def test_repeated_calls_do_not_accumulate_worker_processes_or_threads(self):
+        # Guards `_spawn_and_wait`'s cleanup directly, across success, crash and malformed-
+        # output outcomes: every one of those paths explicitly closes its queue and process
+        # (see `_close_queue`/`_close_process`) rather than leaving them for garbage
+        # collection. A leak in any of those paths would show up as either a worker process
+        # still listed after some iteration, or the parent's own thread count climbing --
+        # `multiprocessing.Queue.close()`/`join_thread()` and `Process.close()` are what
+        # release the underlying pipe/process handles; a leak there does not reliably surface
+        # as a Python-visible thread, but a *feeder* thread left running by a queue that was
+        # never closed would.
+        baseline_threads = threading.active_count()
+        outcomes = ("slow_valid_engine", "crashing_engine", "empty_wav_engine")
+        for i in range(9):
+            provider = _provider(outcomes[i % len(outcomes)])
+            try:
+                provider.synthesize(SynthesizeRequest(text=f"leak check {i}"))
+            except Exception:  # noqa: BLE001 - crash/malformed-output outcomes are expected here
+                pass
+            assert multiprocessing.active_children() == [], f"a worker process leaked at iteration {i}"
+        assert threading.active_count() == baseline_threads, "repeated calls left extra threads running"
+
+
+class TestCancellationDuringSlotWait:
+    def test_a_cancel_while_waiting_for_a_worker_slot_raises_promptly_without_starting_a_worker(self):
+        provider = _provider("slow_valid_engine", max_workers=1)
+        # Simulate the only slot already being held by another in-flight call, without
+        # paying for a real worker process -- the unit under test is `_acquire_slot`'s
+        # polling loop, not worker lifecycle timing, which the other classes already cover.
+        provider._slot.acquire()
+        try:
+            token = CancellationToken()
+
+            def cancel_shortly() -> None:
+                time.sleep(0.25)
+                token.cancel()
+
+            threading.Thread(target=cancel_shortly, daemon=True).start()
+
+            started = time.monotonic()
+            with pytest.raises(SpeechCancelled) as caught:
+                provider.synthesize(SynthesizeRequest(text="hello", cancellation=token, budget_seconds=30.0))
+            elapsed = time.monotonic() - started
+
+            assert caught.value.stage == "waiting for a worker slot"
+            assert elapsed < 2.0, (
+                "a cancellation received mid-wait should be observed within roughly one poll "
+                "interval, not only after the full 30s budget"
+            )
+            assert provider.last_worker_diagnostics is None, "no worker should ever have been spawned"
+            assert multiprocessing.active_children() == [], "no worker process should have started"
+        finally:
+            provider._slot.release()
+
+    def test_the_semaphore_capacity_is_restored_after_a_cancelled_wait(self):
+        provider = _provider("slow_valid_engine", max_workers=1)
+        provider._slot.acquire()  # simulate the slot already being held
+        token = CancellationToken()
+        token.cancel()
+        with pytest.raises(SpeechCancelled):
+            provider.synthesize(SynthesizeRequest(text="hello", cancellation=token))
+        # The cancelled wait above must never have touched the semaphore. Releasing the
+        # simulated holder's slot should restore capacity to exactly 1, not 2 -- a second
+        # acquire succeeding here would mean the cancelled wait leaked an extra release.
+        provider._slot.release()
+        assert provider._slot.acquire(timeout=0.0)
+        assert not provider._slot.acquire(timeout=0.0)
+        provider._slot.release()
+
+    def test_a_timeout_while_waiting_for_a_slot_still_raises_speechtimeout(self):
+        provider = _provider("slow_valid_engine", max_workers=1)
+        provider._slot.acquire()  # simulate the slot already being held, never released
+        try:
+            with pytest.raises(SpeechTimeout):
+                provider.synthesize(SynthesizeRequest(text="hello", budget_seconds=0.3))
+        finally:
+            provider._slot.release()
+
 
 @requires_driver
 class TestRealDriverRepeatedThroughIsolation:

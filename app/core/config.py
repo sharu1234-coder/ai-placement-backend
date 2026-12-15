@@ -384,6 +384,36 @@ class Settings(BaseSettings):
     # from how many PDF-parser subprocesses -- may be alive at once.
     resume_docx_parse_max_concurrency: int = 4
 
+    @field_validator("tts_max_workers")
+    @classmethod
+    def _validate_tts_max_workers(cls, value: int) -> int:
+        """At least one worker, or every isolated synthesis call would wait forever.
+
+        `threading.BoundedSemaphore` already raises `ValueError` for a non-positive value --
+        but only lazily, the first time `_process_worker_slots()` constructs it on the first
+        real synthesis call (see `app/speech/pyttsx3_tts.py`), long after a misconfigured
+        `TTS_MAX_WORKERS=0` was read from the environment. Failing at startup instead turns a
+        deploy-time typo into an import-time error rather than a confusing failure on the
+        first voice request a user makes.
+        """
+        if value < 1:
+            raise ValueError("tts_max_workers must be at least 1")
+        return value
+
+    @field_validator("tts_worker_timeout_seconds")
+    @classmethod
+    def _validate_tts_worker_timeout_seconds(cls, value: float) -> float:
+        """A non-positive timeout would make every isolated synthesis call time out instantly.
+
+        `Deadline` already enforces the same constraint on `budget_seconds` in its own
+        constructor (see `app/speech/contracts.py`) and raises immediately rather than lazily
+        -- this setting gets the same treatment, for the same reason: fail at startup, not on
+        the first request.
+        """
+        if value <= 0:
+            raise ValueError("tts_worker_timeout_seconds must be greater than zero")
+        return value
+
     @field_validator("database_url")
     @classmethod
     def _normalise_postgres_scheme(cls, value: str) -> str:

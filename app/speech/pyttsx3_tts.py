@@ -47,6 +47,7 @@ from app.speech.contracts import (
     Deadline,
     MalformedProviderOutput,
     Speech,
+    SpeechCancelled,
     SpeechError,
     SpeechFailed,
     SpeechTimeout,
@@ -142,9 +143,18 @@ class WorkerDiagnostics:
 
 
 #: Statuses `_run_isolated_synthesis` can return that the worker itself never reports -- it is
-#: the parent, not the worker, that knows a worker ran out of time or exited without a result.
+#: the parent, not the worker, that knows a worker ran out of time, exited without a result, or
+#: was cancelled before a worker was ever spawned.
 _STATUS_TIMEOUT = "timeout"
 _STATUS_CRASHED = "crashed"
+_STATUS_CANCELLED = "cancelled"
+
+#: How often `_acquire_slot` wakes up to re-check cancellation while waiting for a worker slot.
+#: `threading.BoundedSemaphore.acquire` has no cancellation-aware wait primitive, so this polls
+#: with a short timeout rather than blocking for the whole remaining budget in one call -- short
+#: enough that a cancellation received mid-wait is observed within roughly one interval, long
+#: enough not to spend the wait busy-polling.
+_SLOT_POLL_INTERVAL_SECONDS = 0.1
 
 
 class Pyttsx3TextToSpeech(TextToSpeech):
@@ -331,9 +341,11 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         called with a choice the worker computed rather than one read off a live local engine.
         """
         cancellation.raise_if_cancelled(self.name, "driving the speech engine")
-        status, payload, diagnostics = self._run_isolated_synthesis(text, voice, deadline)
+        status, payload, diagnostics = self._run_isolated_synthesis(text, voice, deadline, cancellation)
         self.last_worker_diagnostics = diagnostics
 
+        if status == _STATUS_CANCELLED:
+            raise SpeechCancelled(self.name, "waiting for a worker slot")
         if status == _STATUS_TIMEOUT:
             raise SpeechTimeout(self.name, deadline.elapsed_seconds, deadline.budget_seconds)
         if status == _STATUS_CRASHED:
@@ -364,23 +376,42 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         return payload["audio"]
 
     def _run_isolated_synthesis(
-        self, text: str, voice: Optional[str], deadline: Deadline
+        self, text: str, voice: Optional[str], deadline: Deadline, cancellation: CancellationToken
     ) -> tuple[str, dict, Optional[WorkerDiagnostics]]:
         """Acquire a worker slot, run one worker process, and return its outcome.
 
         The slot (`self._slot`) is a `threading.BoundedSemaphore` -- see the class docstring
         and `app.core.config.Settings.tts_max_workers` for why this bounds concurrency only
-        within this one application process.
+        within this one application process. `_acquire_slot` is what makes the wait for that
+        slot observe cancellation; this method's own job is just to guarantee the semaphore is
+        released if, and only if, it was actually acquired -- a cancelled or timed-out wait
+        never touches it, and a successful acquisition always reaches the `finally` below,
+        because `_spawn_and_wait` reports every outcome (including a crash) as a return value,
+        never an exception.
         """
-        remaining = deadline.budget_seconds - deadline.elapsed_seconds
-        if remaining <= 0:
-            return _STATUS_TIMEOUT, {}, None
-        if not self._slot.acquire(timeout=remaining):
-            return _STATUS_TIMEOUT, {}, None
+        outcome = self._acquire_slot(deadline, cancellation)
+        if outcome is not None:
+            return outcome, {}, None
         try:
             return self._spawn_and_wait(text, voice, deadline)
         finally:
             self._slot.release()
+
+    def _acquire_slot(self, deadline: Deadline, cancellation: CancellationToken) -> Optional[str]:
+        """Wait for a worker slot, polling so a cancellation mid-wait is caught promptly.
+
+        Returns `_STATUS_CANCELLED` or `_STATUS_TIMEOUT` if the wait ends without acquiring
+        the slot, or `None` on a successful acquisition. No worker is ever started, and the
+        semaphore is never touched again by this call, unless this returns `None`.
+        """
+        while True:
+            if cancellation.cancelled:
+                return _STATUS_CANCELLED
+            remaining = deadline.budget_seconds - deadline.elapsed_seconds
+            if remaining <= 0:
+                return _STATUS_TIMEOUT
+            if self._slot.acquire(timeout=min(_SLOT_POLL_INTERVAL_SECONDS, remaining)):
+                return None
 
     def _spawn_and_wait(
         self, text: str, voice: Optional[str], deadline: Deadline
@@ -415,64 +446,114 @@ class Pyttsx3TextToSpeech(TextToSpeech):
                 # explicit terminate/kill below for the ordinary hang case.
                 daemon=True,
             )
-            started = time.monotonic()
             try:
-                proc.start()
-            except OSError as exc:
-                return (
-                    pyttsx3_worker.STATUS_UNAVAILABLE,
-                    {"message": f"could not start a synthesis worker process: {exc}"},
-                    None,
-                )
+                return self._run_worker_to_completion(proc, result_queue, stderr_path, output_path, deadline)
+            finally:
+                # Every path through `_run_worker_to_completion` returns rather than raises
+                # (a `proc.start()` failure included), so this `finally` is reached on every
+                # outcome -- success, crash, timeout -- and is what keeps a long-running
+                # application from slowly accumulating open pipe handles and queue feeder
+                # threads across repeated calls, instead of waiting on garbage collection.
+                self._close_queue(result_queue)
+                self._close_process(proc)
 
-            remaining = min(self._worker_timeout_seconds, max(0.0, deadline.budget_seconds - deadline.elapsed_seconds))
-            proc.join(remaining)
-            timed_out = proc.is_alive()
-            if timed_out:
-                # SIGTERM/TerminateProcess first: lets the OS release the process's own
-                # handles (the native driver's library handles included) rather than
-                # assuming the worst immediately.
-                proc.terminate()
-                proc.join(_TERMINATE_GRACE_SECONDS)
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join(_TERMINATE_GRACE_SECONDS)
-
-            diagnostics = WorkerDiagnostics(
-                wall_seconds=time.monotonic() - started,
-                exit_code=proc.exitcode,
-                stderr_text=_read_capped(stderr_path),
-                timed_out=timed_out,
+    def _run_worker_to_completion(
+        self,
+        proc: multiprocessing.process.BaseProcess,
+        result_queue: "multiprocessing.Queue[tuple[str, dict]]",
+        stderr_path: str,
+        output_path: str,
+        deadline: Deadline,
+    ) -> tuple[str, dict, Optional[WorkerDiagnostics]]:
+        started = time.monotonic()
+        try:
+            proc.start()
+        except OSError as exc:
+            return (
+                pyttsx3_worker.STATUS_UNAVAILABLE,
+                {"message": f"could not start a synthesis worker process: {exc}"},
+                None,
             )
 
-            if timed_out:
-                return _STATUS_TIMEOUT, {}, diagnostics
+        remaining = min(self._worker_timeout_seconds, max(0.0, deadline.budget_seconds - deadline.elapsed_seconds))
+        proc.join(remaining)
+        timed_out = proc.is_alive()
+        if timed_out:
+            # SIGTERM/TerminateProcess first: lets the OS release the process's own
+            # handles (the native driver's library handles included) rather than
+            # assuming the worst immediately.
+            proc.terminate()
+            proc.join(_TERMINATE_GRACE_SECONDS)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(_TERMINATE_GRACE_SECONDS)
 
+        diagnostics = WorkerDiagnostics(
+            wall_seconds=time.monotonic() - started,
+            exit_code=proc.exitcode,
+            stderr_text=_read_capped(stderr_path),
+            timed_out=timed_out,
+        )
+
+        if timed_out:
+            return _STATUS_TIMEOUT, {}, diagnostics
+
+        try:
+            status, payload = result_queue.get(timeout=_RESULT_QUEUE_DRAIN_TIMEOUT_SECONDS)
+        except queue.Empty:
+            # The process has already exited (join returned without `timed_out`) but put
+            # nothing on the queue -- an `os._exit`, a segfault, or an OS-level kill. There
+            # is no exception to catch for this; absence of a message is the only signal.
+            detail = f": {diagnostics.stderr_text}" if diagnostics.stderr_text else ""
+            return (
+                _STATUS_CRASHED,
+                {"message": f"the synthesis worker exited (code {proc.exitcode}) without a result{detail}"},
+                diagnostics,
+            )
+
+        if status == pyttsx3_worker.STATUS_OK:
             try:
-                status, payload = result_queue.get(timeout=_RESULT_QUEUE_DRAIN_TIMEOUT_SECONDS)
-            except queue.Empty:
-                # The process has already exited (join returned without `timed_out`) but put
-                # nothing on the queue -- an `os._exit`, a segfault, or an OS-level kill. There
-                # is no exception to catch for this; absence of a message is the only signal.
-                detail = f": {diagnostics.stderr_text}" if diagnostics.stderr_text else ""
+                audio = Path(output_path).read_bytes()
+            except OSError as exc:
                 return (
-                    _STATUS_CRASHED,
-                    {"message": f"the synthesis worker exited (code {proc.exitcode}) without a result{detail}"},
+                    pyttsx3_worker.STATUS_ERROR,
+                    {"message": f"the driver wrote no output file: {exc}"},
                     diagnostics,
                 )
+            payload = dict(payload, audio=audio)
 
-            if status == pyttsx3_worker.STATUS_OK:
-                try:
-                    audio = Path(output_path).read_bytes()
-                except OSError as exc:
-                    return (
-                        pyttsx3_worker.STATUS_ERROR,
-                        {"message": f"the driver wrote no output file: {exc}"},
-                        diagnostics,
-                    )
-                payload = dict(payload, audio=audio)
+        return status, payload, diagnostics
 
-            return status, payload, diagnostics
+    @staticmethod
+    def _close_queue(result_queue: "multiprocessing.Queue[tuple[str, dict]]") -> None:
+        """Release this call's queue so it cannot accumulate across repeated calls.
+
+        `close()` releases the parent's own handle on the underlying pipe; `join_thread()`
+        then waits for this process's feeder thread, if `put()` was ever called *here*, to
+        finish flushing before the queue is discarded. The parent only ever calls `get()` on
+        this queue, never `put()`, so in practice `join_thread()` is always a safe no-op --
+        it is still called, both because that is the documented-safe pairing for `close()`
+        and so that remains true even if that invariant ever changes.
+        """
+        result_queue.close()
+        result_queue.join_thread()
+
+    @staticmethod
+    def _close_process(proc: multiprocessing.process.BaseProcess) -> None:
+        """Release this call's process handle once it is confirmed not running.
+
+        `Process.close()` raises `ValueError` if the process is still alive, so this guards
+        with `is_alive()` first rather than assuming the join/terminate/kill sequence above
+        always succeeded. `is_alive()` is also `False` for a process that was never started
+        (a `proc.start()` failure), so this is safe to call unconditionally from the
+        `finally` in `_spawn_and_wait`. In the one case this guard actually trips -- a worker
+        still alive even after `kill()` -- the handle is deliberately left for garbage
+        collection rather than closed out from under a running process.
+        """
+        if proc.is_alive():
+            logger.warning("a pyttsx3 synthesis worker process was still alive after cleanup; leaking its handle")
+            return
+        proc.close()
 
     @staticmethod
     def _default_engine() -> Any:
