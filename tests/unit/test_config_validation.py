@@ -448,6 +448,39 @@ class TestDatabaseUrlSchemeNormalisation:
             validate_for_production()
 
 
+class TestTtsWorkerSettingsValidation:
+    """`tts_max_workers`/`tts_worker_timeout_seconds` are read by
+    `Pyttsx3TextToSpeech._process_worker_slots`/`_spawn_and_wait` (app/speech/pyttsx3_tts.py)
+    lazily, on the first real synthesis call -- a misconfigured `TTS_MAX_WORKERS=0` or
+    `TTS_WORKER_TIMEOUT_SECONDS=0` would otherwise surface only then, as a confusing
+    `threading.BoundedSemaphore`/`Deadline` error on a user's first voice request rather than
+    at startup. These field_validators fail construction instead, matching the treatment
+    `_normalise_postgres_scheme` already gives `database_url` above.
+    """
+
+    def test_a_zero_worker_cap_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="tts_max_workers"):
+            Settings(tts_max_workers=0)
+
+    def test_a_negative_worker_cap_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="tts_max_workers"):
+            Settings(tts_max_workers=-1)
+
+    def test_a_positive_worker_cap_is_accepted(self) -> None:
+        assert Settings(tts_max_workers=5).tts_max_workers == 5
+
+    def test_a_zero_worker_timeout_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="tts_worker_timeout_seconds"):
+            Settings(tts_worker_timeout_seconds=0)
+
+    def test_a_negative_worker_timeout_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="tts_worker_timeout_seconds"):
+            Settings(tts_worker_timeout_seconds=-5.0)
+
+    def test_a_positive_worker_timeout_is_accepted(self) -> None:
+        assert Settings(tts_worker_timeout_seconds=12.5).tts_worker_timeout_seconds == 12.5
+
+
 class TestTokenEncryptionKeyGuard:
     """TOKEN_ENCRYPTION_KEY gets the Razorpay treatment, not the JWT treatment, and the
     difference is deliberate.

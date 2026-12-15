@@ -78,6 +78,30 @@ class Settings(BaseSettings):
     # actually listened, without another code change.
     tts_voice_rate: int = 0
 
+    # How many pyttsx3 synthesis worker *processes* one application process will run at once.
+    #
+    # `Pyttsx3TextToSpeech` isolates each synthesis call in its own spawned process -- see
+    # app/speech/pyttsx3_worker.py for why: the native driver (SAPI5 on Windows, espeak-ng on
+    # Linux) delivers completion through a callback that can outlive the Python engine object,
+    # and no pyttsx3 lifecycle hook proves that callback has finished before the next call
+    # reuses the same process-wide native handle. A fresh process per call makes that race
+    # structurally impossible rather than merely unlikely.
+    #
+    # This cap is an in-memory `threading.BoundedSemaphore`, so it bounds concurrency *within
+    # one application process only*. Running N gunicorn/uvicorn worker processes multiplies the
+    # real ceiling to N x this number, and M replicas multiplies it again to N x M x this number
+    # -- there is no cross-process or cross-replica coordination here. Size this per-process
+    # value, and the deployment's process/replica count, with that multiplication in mind.
+    tts_max_workers: int = 2
+
+    # Hard wall-clock ceiling on one synthesis worker process, independent of (and bounded by)
+    # the per-request `budget_seconds` in `SynthesizeRequest`. A worker that exceeds this is
+    # terminated and, if that does not end it, killed -- see
+    # `Pyttsx3TextToSpeech._run_isolated_synthesis`. Exists because a hung native driver call
+    # cannot be interrupted any other way: it is a blocking C call, not Python code that checks
+    # a flag.
+    tts_worker_timeout_seconds: float = 20.0
+
     # The hard wall-clock ceiling on ONE logical AI operation -- every attempt, every retry,
     # every backoff and the one schema correction, added together (see app/ai/retry.py). It is
     # the only number in this system that was already a statement about how long a person will
@@ -359,6 +383,36 @@ class Settings(BaseSettings):
     # app/services/resume_docx_parsing.py), so this bounds how many of those -- separately
     # from how many PDF-parser subprocesses -- may be alive at once.
     resume_docx_parse_max_concurrency: int = 4
+
+    @field_validator("tts_max_workers")
+    @classmethod
+    def _validate_tts_max_workers(cls, value: int) -> int:
+        """At least one worker, or every isolated synthesis call would wait forever.
+
+        `threading.BoundedSemaphore` already raises `ValueError` for a non-positive value --
+        but only lazily, the first time `_process_worker_slots()` constructs it on the first
+        real synthesis call (see `app/speech/pyttsx3_tts.py`), long after a misconfigured
+        `TTS_MAX_WORKERS=0` was read from the environment. Failing at startup instead turns a
+        deploy-time typo into an import-time error rather than a confusing failure on the
+        first voice request a user makes.
+        """
+        if value < 1:
+            raise ValueError("tts_max_workers must be at least 1")
+        return value
+
+    @field_validator("tts_worker_timeout_seconds")
+    @classmethod
+    def _validate_tts_worker_timeout_seconds(cls, value: float) -> float:
+        """A non-positive timeout would make every isolated synthesis call time out instantly.
+
+        `Deadline` already enforces the same constraint on `budget_seconds` in its own
+        constructor (see `app/speech/contracts.py`) and raises immediately rather than lazily
+        -- this setting gets the same treatment, for the same reason: fail at startup, not on
+        the first request.
+        """
+        if value <= 0:
+            raise ValueError("tts_worker_timeout_seconds must be greater than zero")
+        return value
 
     @field_validator("database_url")
     @classmethod
