@@ -20,8 +20,13 @@ rather than returning silence as if it were audio.
 from __future__ import annotations
 
 import logging
+import multiprocessing
+import os
+import queue
 import tempfile
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -33,6 +38,7 @@ from app.core.voice_selection import (
     log_choice,
     select_voice,
 )
+from app.speech import pyttsx3_worker
 from app.speech.audio import read_wav, wav_duration_seconds
 from app.speech.contracts import (
     AudioEncoding,
@@ -43,6 +49,7 @@ from app.speech.contracts import (
     Speech,
     SpeechError,
     SpeechFailed,
+    SpeechTimeout,
     SpeechUnavailable,
     SynthesizeRequest,
     TextToSpeech,
@@ -62,8 +69,119 @@ DEFAULT_MAX_CHARACTERS = 2_000
 
 DEFAULT_BUDGET_SECONDS = 60.0
 
+#: How long `terminate()` gets to end a hung worker before `kill()` is used instead. SIGTERM
+#: (Windows: TerminateProcess) is tried first so the OS can release the process's own handles
+#: cleanly; a worker that ignores it after this many seconds is assumed wedged inside the
+#: native driver and is killed outright.
+_TERMINATE_GRACE_SECONDS = 5.0
+
+#: How long the parent waits on the result queue after a worker process has already exited.
+#: The process is gone by the time this runs, so this is not a synthesis budget -- it only
+#: covers the time for an already-written pipe buffer to become readable. Kept short and
+#: separate from the worker's own deadline: the investigation that preceded this
+#: implementation measured a naive 5s here adding a full 5s to every detected crash, which is
+#: pure queue-polling overhead, not spawn or synthesis cost.
+_RESULT_QUEUE_DRAIN_TIMEOUT_SECONDS = 2.0
+
+#: Stderr is captured so a native-driver warning is never silently lost (see
+#: `pyttsx3_worker.run_worker`), but an application must not let one bad worker's output grow
+#: its memory or logs without bound.
+_MAX_STDERR_BYTES = 65_536
+
+#: Process-wide default worker cap and per-worker deadline, used when a `Pyttsx3TextToSpeech`
+#: is constructed without an explicit override (every real deployment call). See
+#: `app.core.config.Settings.tts_max_workers` for why this is a *per application process* bound.
+_process_slots_lock = threading.Lock()
+_process_slots: Optional[threading.BoundedSemaphore] = None
+
+
+def _process_worker_slots() -> threading.BoundedSemaphore:
+    """The process-wide synthesis worker cap, created once from configuration.
+
+    Shared by every `Pyttsx3TextToSpeech` instance built with the default `max_workers=None`
+    in this process -- a cap that is per-instance would not bound anything real, because
+    `app.speech.selection.get_text_to_speech()` builds a fresh instance per call. An instance
+    given its own explicit `max_workers` (tests; a deployment wanting a different cap on one
+    instance) gets its own semaphore instead, deliberately not shared.
+    """
+    global _process_slots
+    if _process_slots is None:
+        with _process_slots_lock:
+            if _process_slots is None:
+                from app.core.config import settings
+
+                _process_slots = threading.BoundedSemaphore(settings.tts_max_workers)
+    return _process_slots
+
+
+def _read_capped(path: str, max_bytes: int = _MAX_STDERR_BYTES) -> str:
+    """The worker's stderr, bounded, for diagnostics -- never unboundedly retained."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError:
+        return ""
+    text = data[:max_bytes].decode("utf-8", errors="replace")
+    if len(data) > max_bytes:
+        text += "...[truncated]"
+    return text
+
+
+@dataclass(frozen=True)
+class WorkerDiagnostics:
+    """What happened to one synthesis worker process, for logs and for tests.
+
+    Exposed on the adapter as `last_worker_diagnostics` rather than only logged, because a
+    caller debugging a slow or failed turn needs the same facts a test asserts on.
+    """
+
+    wall_seconds: float
+    exit_code: Optional[int]
+    stderr_text: str
+    timed_out: bool
+
+
+#: Statuses `_run_isolated_synthesis` can return that the worker itself never reports -- it is
+#: the parent, not the worker, that knows a worker ran out of time or exited without a result.
+_STATUS_TIMEOUT = "timeout"
+_STATUS_CRASHED = "crashed"
+
 
 class Pyttsx3TextToSpeech(TextToSpeech):
+    """TTS over pyttsx3, with every real synthesis call isolated in its own process.
+
+    ## Why a process per call
+
+    `pyttsx3.init()` wraps a native driver (SAPI5/COM on Windows, espeak-ng through ctypes on
+    Linux) whose completion is delivered through an asynchronous callback -- not necessarily
+    before `Engine.runAndWait()` returns. `DriverProxy` holds only a `weakref.proxy` to itself,
+    and no pyttsx3 lifecycle hook proves a callback has finished before the engine is torn down
+    and the next call's engine reuses the same process-wide native handle. A real instance of
+    this was found in CI: two swallowed `ReferenceError: weakly-referenced object no longer
+    exists` warnings inside espeak's `_onSynth`, immediately preceding an unrelated-looking
+    0-byte WAV on a later call. A process-wide lock plus forced `gc.collect()` narrows that
+    race; it cannot close it, because the hazard is asynchronous and native, which Python-level
+    serialisation does not control. Giving every call its own process closes it structurally:
+    the native handle dies with the process, so there is no later call for a stray callback to
+    reach. See `app/speech/pyttsx3_worker.py` for the worker side of this, and the
+    fix/tts-engine-lifecycle investigation this superseded for the full evidence trail.
+
+    ## Two engine-construction seams, on purpose
+
+    `engine_factory` (a callable) is unchanged from before this adapter was made process-safe:
+    it runs **in this process**, synchronously, and exists for this adapter's own fast,
+    deterministic unit tests (a fake engine with no real driver). It deliberately bypasses
+    process isolation -- there is no native driver involved when a test supplies a fake, so
+    there is nothing for isolation to protect.
+
+    `engine_factory_ref` (a `"module:attribute"` string) is the seam for the isolated path:
+    resolved fresh *inside* the spawned worker via `pyttsx3_worker.resolve_factory`, because a
+    closure cannot cross a `multiprocessing` `spawn` boundary -- only picklable values can, and
+    a string is. Every real deployment call uses the default (`pyttsx3_worker.default_engine`,
+    real `pyttsx3.init()`); a test overrides it to inject a fault -- a hang, a crash, an empty
+    file -- at the one layer `engine_factory` cannot reach: inside the worker itself.
+    """
+
     name = "pyttsx3"
 
     def __init__(
@@ -72,14 +190,28 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         max_characters: int = DEFAULT_MAX_CHARACTERS,
         budget_seconds: float = DEFAULT_BUDGET_SECONDS,
         engine_factory: Any = None,
+        engine_factory_ref: Optional[str] = None,
+        max_workers: Optional[int] = None,
+        worker_timeout_seconds: Optional[float] = None,
     ) -> None:
         self.max_characters = max_characters
         self.budget_seconds = budget_seconds
-        # Injectable so the failure paths -- a driver that will not start, one that writes
-        # nothing, one that writes a broken header -- are testable on any host. Each of those
-        # has been seen in this project; none of them is reachable from a test that needs a
-        # working speech engine.
+        # In-process test seam. See the class docstring: unchanged behaviour, still bypasses
+        # process isolation entirely, still exists for the same reason it always has -- a fake
+        # engine has no native driver to isolate.
         self._engine_factory = engine_factory
+        # Isolated-worker test seam. Ignored when `engine_factory` is set (the in-process path
+        # never spawns a worker, so there is nothing to resolve a reference for).
+        self._engine_factory_ref = engine_factory_ref or pyttsx3_worker.DEFAULT_ENGINE_FACTORY_REF
+        if worker_timeout_seconds is None:
+            from app.core.config import settings
+
+            worker_timeout_seconds = settings.tts_worker_timeout_seconds
+        self._worker_timeout_seconds = worker_timeout_seconds
+        # None (the default, every real deployment call) shares the one process-wide cap --
+        # see `_process_worker_slots`. An explicit value (tests; a deployment that wants a
+        # different cap on one instance) gets its own semaphore, deliberately not shared.
+        self._slot = threading.BoundedSemaphore(max_workers) if max_workers is not None else _process_worker_slots()
         # Populated from the driver the first time one starts. `capabilities` is called before
         # every request and must stay cheap, so it cannot start an engine to enumerate -- but
         # declaring the empty set forever was its own bug: the contract reads empty as "one
@@ -89,6 +221,10 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         #: Deliberately not reset between calls: the last known answer is more useful than
         #: None when something downstream asks why the voice sounds wrong.
         self.last_voice_choice: Optional[VoiceChoice] = None
+        #: The most recent isolated worker's diagnostics (None on the in-process path, which
+        #: has no worker). Exposed so a caller debugging a slow or failed turn has the same
+        #: facts a test asserts on, without re-deriving them.
+        self.last_worker_diagnostics: Optional[WorkerDiagnostics] = None
 
     @property
     def capabilities(self) -> TtsCapabilities:
@@ -117,7 +253,10 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         logger.info("synthesising %d characters with %s", len(request.text), self.name)
 
         started = time.monotonic()
-        audio = self._write_wav(request.text, cancellation, request.voice)
+        if self._engine_factory is not None:
+            audio = self._write_wav_in_process(request.text, cancellation, request.voice)
+        else:
+            audio = self._write_wav_isolated(request.text, cancellation, request.voice, deadline)
         latency = time.monotonic() - started
         deadline.raise_if_expired(self.name)
 
@@ -151,9 +290,10 @@ class Pyttsx3TextToSpeech(TextToSpeech):
             first_audio_latency_seconds=latency,
         )
 
-    def _write_wav(
+    def _write_wav_in_process(
         self, text: str, cancellation: CancellationToken, voice: Optional[str] = None
     ) -> bytes:
+        """The in-process path: used only when `engine_factory` was injected. See class docstring."""
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
             path = handle.name
         try:
@@ -179,6 +319,160 @@ class Pyttsx3TextToSpeech(TextToSpeech):
                 raise SpeechFailed(self.name, f"the driver wrote no output file: {exc}") from exc
         finally:
             Path(path).unlink(missing_ok=True)
+
+    def _write_wav_isolated(
+        self, text: str, cancellation: CancellationToken, voice: Optional[str], deadline: Deadline
+    ) -> bytes:
+        """The production path: one spawned worker process, exactly one call.
+
+        Mirrors `_write_wav_in_process`'s exception taxonomy and voice-selection/enforcement
+        behaviour exactly, just split across a process boundary: `_enforce_voice` (unchanged)
+        is still the one place that turns a fallback outcome into `SpeechUnavailable`, now
+        called with a choice the worker computed rather than one read off a live local engine.
+        """
+        cancellation.raise_if_cancelled(self.name, "driving the speech engine")
+        status, payload, diagnostics = self._run_isolated_synthesis(text, voice, deadline)
+        self.last_worker_diagnostics = diagnostics
+
+        if status == _STATUS_TIMEOUT:
+            raise SpeechTimeout(self.name, deadline.elapsed_seconds, deadline.budget_seconds)
+        if status == _STATUS_CRASHED:
+            raise SpeechFailed(self.name, payload["message"])
+        if status == pyttsx3_worker.STATUS_UNAVAILABLE:
+            raise SpeechUnavailable(
+                self.name, f"the host speech driver could not be initialised: {payload['message']}"
+            )
+        if status == pyttsx3_worker.STATUS_ERROR:
+            raise SpeechFailed(self.name, payload["message"])
+
+        # STATUS_OK or STATUS_VOICE_BLOCKED: both carry the voice selection the worker made.
+        self._observed_voices = payload["observed_voices"]
+        choice = payload["choice"]
+        self.last_voice_choice = choice
+        log_choice(choice, where=self.name)
+        # Raises SpeechUnavailable when the voice is required and unmet. For
+        # STATUS_VOICE_BLOCKED this is guaranteed to raise -- the worker only reports that
+        # status under the identical condition (see `pyttsx3_worker.run_worker`) -- so no
+        # synthesis was wasted on a request already known to be refused.
+        self._enforce_voice(choice)
+
+        # runAndWait (inside the worker) blocks until the file is written, so a cancel
+        # observed here arrived too late to stop the work -- same honesty constraint as the
+        # in-process path: the wasted synthesis is cheaper than pretending a blocking native
+        # call was interruptible.
+        cancellation.raise_if_cancelled(self.name, "finishing synthesis")
+        return payload["audio"]
+
+    def _run_isolated_synthesis(
+        self, text: str, voice: Optional[str], deadline: Deadline
+    ) -> tuple[str, dict, Optional[WorkerDiagnostics]]:
+        """Acquire a worker slot, run one worker process, and return its outcome.
+
+        The slot (`self._slot`) is a `threading.BoundedSemaphore` -- see the class docstring
+        and `app.core.config.Settings.tts_max_workers` for why this bounds concurrency only
+        within this one application process.
+        """
+        remaining = deadline.budget_seconds - deadline.elapsed_seconds
+        if remaining <= 0:
+            return _STATUS_TIMEOUT, {}, None
+        if not self._slot.acquire(timeout=remaining):
+            return _STATUS_TIMEOUT, {}, None
+        try:
+            return self._spawn_and_wait(text, voice, deadline)
+        finally:
+            self._slot.release()
+
+    def _spawn_and_wait(
+        self, text: str, voice: Optional[str], deadline: Deadline
+    ) -> tuple[str, dict, Optional[WorkerDiagnostics]]:
+        from app.core.config import settings
+
+        ctx = multiprocessing.get_context("spawn")
+        with tempfile.TemporaryDirectory(prefix="pyttsx3-worker-") as tmpdir:
+            output_path = os.path.join(tmpdir, "speech.wav")
+            stderr_path = os.path.join(tmpdir, "stderr.log")
+            # Securely created: `TemporaryDirectory` uses `mkdtemp`, which creates a
+            # user-restricted directory (0700 on POSIX; the caller's own temp namespace on
+            # Windows), and the whole directory -- worker output, stderr log, anything else a
+            # future factory writes -- is removed unconditionally when this `with` block ends,
+            # including on every early return below.
+            result_queue = ctx.Queue()
+            proc = ctx.Process(
+                target=pyttsx3_worker.run_worker,
+                args=(
+                    self._engine_factory_ref,
+                    text,
+                    voice,
+                    settings.tts_voice_rate,
+                    settings.tts_voice_required,
+                    output_path,
+                    stderr_path,
+                    result_queue,
+                ),
+                # Daemonic so an unexpected parent exit (the app process dying) does not leave
+                # an orphaned synthesis worker behind -- multiprocessing terminates daemonic
+                # children at interpreter shutdown. This is in addition to, not instead of, the
+                # explicit terminate/kill below for the ordinary hang case.
+                daemon=True,
+            )
+            started = time.monotonic()
+            try:
+                proc.start()
+            except OSError as exc:
+                return (
+                    pyttsx3_worker.STATUS_UNAVAILABLE,
+                    {"message": f"could not start a synthesis worker process: {exc}"},
+                    None,
+                )
+
+            remaining = min(self._worker_timeout_seconds, max(0.0, deadline.budget_seconds - deadline.elapsed_seconds))
+            proc.join(remaining)
+            timed_out = proc.is_alive()
+            if timed_out:
+                # SIGTERM/TerminateProcess first: lets the OS release the process's own
+                # handles (the native driver's library handles included) rather than
+                # assuming the worst immediately.
+                proc.terminate()
+                proc.join(_TERMINATE_GRACE_SECONDS)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(_TERMINATE_GRACE_SECONDS)
+
+            diagnostics = WorkerDiagnostics(
+                wall_seconds=time.monotonic() - started,
+                exit_code=proc.exitcode,
+                stderr_text=_read_capped(stderr_path),
+                timed_out=timed_out,
+            )
+
+            if timed_out:
+                return _STATUS_TIMEOUT, {}, diagnostics
+
+            try:
+                status, payload = result_queue.get(timeout=_RESULT_QUEUE_DRAIN_TIMEOUT_SECONDS)
+            except queue.Empty:
+                # The process has already exited (join returned without `timed_out`) but put
+                # nothing on the queue -- an `os._exit`, a segfault, or an OS-level kill. There
+                # is no exception to catch for this; absence of a message is the only signal.
+                detail = f": {diagnostics.stderr_text}" if diagnostics.stderr_text else ""
+                return (
+                    _STATUS_CRASHED,
+                    {"message": f"the synthesis worker exited (code {proc.exitcode}) without a result{detail}"},
+                    diagnostics,
+                )
+
+            if status == pyttsx3_worker.STATUS_OK:
+                try:
+                    audio = Path(output_path).read_bytes()
+                except OSError as exc:
+                    return (
+                        pyttsx3_worker.STATUS_ERROR,
+                        {"message": f"the driver wrote no output file: {exc}"},
+                        diagnostics,
+                    )
+                payload = dict(payload, audio=audio)
+
+            return status, payload, diagnostics
 
     @staticmethod
     def _default_engine() -> Any:

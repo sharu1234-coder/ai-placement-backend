@@ -78,6 +78,30 @@ class Settings(BaseSettings):
     # actually listened, without another code change.
     tts_voice_rate: int = 0
 
+    # How many pyttsx3 synthesis worker *processes* one application process will run at once.
+    #
+    # `Pyttsx3TextToSpeech` isolates each synthesis call in its own spawned process -- see
+    # app/speech/pyttsx3_worker.py for why: the native driver (SAPI5 on Windows, espeak-ng on
+    # Linux) delivers completion through a callback that can outlive the Python engine object,
+    # and no pyttsx3 lifecycle hook proves that callback has finished before the next call
+    # reuses the same process-wide native handle. A fresh process per call makes that race
+    # structurally impossible rather than merely unlikely.
+    #
+    # This cap is an in-memory `threading.BoundedSemaphore`, so it bounds concurrency *within
+    # one application process only*. Running N gunicorn/uvicorn worker processes multiplies the
+    # real ceiling to N x this number, and M replicas multiplies it again to N x M x this number
+    # -- there is no cross-process or cross-replica coordination here. Size this per-process
+    # value, and the deployment's process/replica count, with that multiplication in mind.
+    tts_max_workers: int = 2
+
+    # Hard wall-clock ceiling on one synthesis worker process, independent of (and bounded by)
+    # the per-request `budget_seconds` in `SynthesizeRequest`. A worker that exceeds this is
+    # terminated and, if that does not end it, killed -- see
+    # `Pyttsx3TextToSpeech._run_isolated_synthesis`. Exists because a hung native driver call
+    # cannot be interrupted any other way: it is a blocking C call, not Python code that checks
+    # a flag.
+    tts_worker_timeout_seconds: float = 20.0
+
     # The hard wall-clock ceiling on ONE logical AI operation -- every attempt, every retry,
     # every backoff and the one schema correction, added together (see app/ai/retry.py). It is
     # the only number in this system that was already a statement about how long a person will
