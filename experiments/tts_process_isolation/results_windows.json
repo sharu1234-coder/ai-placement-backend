@@ -1,0 +1,48 @@
+{
+  "platform": {
+    "system": "Windows",
+    "release": "11",
+    "python": "3.12.10"
+  },
+  "driver_available": true,
+  "repeated_real_driver_synthesis": {
+    "skipped": false,
+    "iterations": 60,
+    "failures": [],
+    "native_callback_warnings": [],
+    "latency_seconds": {
+      "min": 0.5929999999971187,
+      "max": 1.0469999999986612,
+      "mean": 0.7747333333333396,
+      "median": 0.75,
+      "stdev": 0.11471465951368433,
+      "samples": 60
+    }
+  },
+  "concurrency_limit": {
+    "requests": 4,
+    "max_workers": 2,
+    "total_wall_seconds": 2.7659999999996217,
+    "observed_peak_concurrent_processes": 2
+  },
+  "failure_modes": {
+    "hang": {
+      "outcome": "SpeechTimeout: pyttsx3-process-isolated-experiment exceeded its 2s budget after 2.02s",
+      "elapsed_seconds": 2.0159999999996217,
+      "exit_code": -15,
+      "timed_out": true
+    },
+    "crash": {
+      "outcome": "SpeechFailed: pyttsx3-process-isolated-experiment failed: worker process exited (code 139) without reporting a result; stderr: (empty)",
+      "elapsed_seconds": 5.359000000000378,
+      "exit_code": 139,
+      "timed_out": false
+    },
+    "empty_wav": {
+      "outcome": "SpeechUnavailable: pyttsx3-process-isolated-experiment is unavailable: the host speech driver produced no usable WAV (audio returned unusable output: not a usable WAV: 0 bytes, starts with b'')",
+      "elapsed_seconds": 0.4219999999986612,
+      "exit_code": 0,
+      "timed_out": false
+    }
+  }
+}
