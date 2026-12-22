@@ -117,6 +117,24 @@ class TestRealSynthesis:
         # driver that writes the right number of zero samples.
         assert float(np.abs(samples).max()) > 0.01
 
+    def test_repeated_synthesis_in_one_process_stays_non_silent(self):
+        """Regression test for the post-merge CI flake this fix closes out.
+
+        `app/speech/pyttsx3_tts.py` isolates every real synthesis call in its own spawned
+        worker process (see that module's class docstring), so there is no engine or native
+        handle shared between calls for a later call to reuse while still half torn down --
+        the structural fix for the race that let a later call in this exact class synthesise
+        0 bytes. A single pass already covers "does it work once"; this is "does the second,
+        third, ... call still work", which is what actually varied.
+        """
+        peaks = []
+        for _ in range(6):
+            provider = Pyttsx3TextToSpeech()
+            audio = provider.synthesize(SynthesizeRequest(text=SENTENCE)).audio
+            samples, _fmt = read_wav(audio)
+            peaks.append(float(np.abs(samples).max()))
+        assert all(peak > 0.01 for peak in peaks), peaks
+
 
 @requires_weights
 class TestRealRecognition:
