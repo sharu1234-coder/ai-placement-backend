@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import multiprocessing.connection
 import os
 import queue
 import tempfile
@@ -126,6 +127,23 @@ def _read_capped(path: str, max_bytes: int = _MAX_STDERR_BYTES) -> str:
     if len(data) > max_bytes:
         text += "...[truncated]"
     return text
+
+
+def _wait_for_exit(proc: multiprocessing.process.BaseProcess, timeout: float) -> bool:
+    """Wait up to `timeout` seconds for a started worker to exit; True once it has.
+
+    Decided by the process's sentinel, which becomes ready when the worker exits -- never by
+    `join()`, `is_alive()` or `exitcode`, which on POSIX depend on this thread being the one
+    to collect the exit status with `os.waitpid`. Every `Process.start()` and
+    `multiprocessing.active_children()` in this application process first collects the
+    status of *every* finished child (other requests' workers and the resume parsers'
+    included). If one in another thread gets there first, this thread's `waitpid` fails with
+    ECHILD, which `multiprocessing` reports as "still running" -- so a worker that had
+    already finished was treated as hung and its result reported as a timeout ("exceeded its
+    60s budget after 1.3s", CI run 51829769968, when a queued request's `start()` hit that
+    window). Windows waits on a process handle instead, so the race is POSIX-only.
+    """
+    return bool(multiprocessing.connection.wait([proc.sentinel], timeout))
 
 
 @dataclass(frozen=True)
@@ -476,17 +494,22 @@ class Pyttsx3TextToSpeech(TextToSpeech):
             )
 
         remaining = min(self._worker_timeout_seconds, max(0.0, deadline.budget_seconds - deadline.elapsed_seconds))
-        proc.join(remaining)
-        timed_out = proc.is_alive()
+        exited = _wait_for_exit(proc, remaining)
+        timed_out = not exited
         if timed_out:
             # SIGTERM/TerminateProcess first: lets the OS release the process's own
             # handles (the native driver's library handles included) rather than
             # assuming the worst immediately.
             proc.terminate()
-            proc.join(_TERMINATE_GRACE_SECONDS)
-            if proc.is_alive():
+            exited = _wait_for_exit(proc, _TERMINATE_GRACE_SECONDS)
+            if not exited:
                 proc.kill()
-                proc.join(_TERMINATE_GRACE_SECONDS)
+                exited = _wait_for_exit(proc, _TERMINATE_GRACE_SECONDS)
+        if exited:
+            # Collect the exit status for `exitcode` and `close()`. Returns at once, because the
+            # sentinel already shows the worker is gone; leaves `exitcode` unknown (None) when a
+            # concurrent sweep (see `_wait_for_exit`) collected the status first.
+            proc.join()
 
         diagnostics = WorkerDiagnostics(
             wall_seconds=time.monotonic() - started,
@@ -501,13 +524,14 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         try:
             status, payload = result_queue.get(timeout=_RESULT_QUEUE_DRAIN_TIMEOUT_SECONDS)
         except queue.Empty:
-            # The process has already exited (join returned without `timed_out`) but put
-            # nothing on the queue -- an `os._exit`, a segfault, or an OS-level kill. There
+            # The process has already exited (its sentinel was ready, so not `timed_out`) but
+            # put nothing on the queue -- an `os._exit`, a segfault, or an OS-level kill. There
             # is no exception to catch for this; absence of a message is the only signal.
             detail = f": {diagnostics.stderr_text}" if diagnostics.stderr_text else ""
+            code = "unknown" if diagnostics.exit_code is None else diagnostics.exit_code
             return (
                 _STATUS_CRASHED,
-                {"message": f"the synthesis worker exited (code {proc.exitcode}) without a result{detail}"},
+                {"message": f"the synthesis worker exited (code {code}) without a result{detail}"},
                 diagnostics,
             )
 
@@ -540,18 +564,30 @@ class Pyttsx3TextToSpeech(TextToSpeech):
 
     @staticmethod
     def _close_process(proc: multiprocessing.process.BaseProcess) -> None:
-        """Release this call's process handle once it is confirmed not running.
+        """Release this call's process handle once the worker is confirmed gone.
 
-        `Process.close()` raises `ValueError` if the process is still alive, so this guards
-        with `is_alive()` first rather than assuming the join/terminate/kill sequence above
-        always succeeded. `is_alive()` is also `False` for a process that was never started
-        (a `proc.start()` failure), so this is safe to call unconditionally from the
-        `finally` in `_spawn_and_wait`. In the one case this guard actually trips -- a worker
-        still alive even after `kill()` -- the handle is deliberately left for garbage
-        collection rather than closed out from under a running process.
+        `Process.close()` raises `ValueError` unless this object itself has collected the
+        worker's exit status, so it is called only then -- and for a process that never
+        started (a `proc.start()` failure), where it has nothing to release and only marks the
+        object closed, which keeps this safe to call unconditionally from the `finally` in
+        `_spawn_and_wait`. Two cases deliberately leave the handle for garbage collection:
+
+        * still running even after `kill()` (its sentinel is not ready) -- never closed out
+          from under a running process;
+        * exited, but its status was collected by a concurrent sweep (see `_wait_for_exit`)
+          that has not yet published it to this object. That sweep finishes publishing it and
+          drops the process from `multiprocessing`'s child registry itself; the object's own
+          finalizer then releases its handle. `is_alive()` cannot tell this case apart from
+          the first: it reports both as running.
         """
-        if proc.is_alive():
+        if proc.pid is None:
+            proc.close()
+            return
+        if not _wait_for_exit(proc, 0):
             logger.warning("a pyttsx3 synthesis worker process was still alive after cleanup; leaking its handle")
+            return
+        if proc.exitcode is None:
+            logger.debug("a pyttsx3 synthesis worker's exit status was collected by another thread; not closing it here")
             return
         proc.close()
 
