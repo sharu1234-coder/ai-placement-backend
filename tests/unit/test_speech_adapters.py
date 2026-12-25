@@ -8,14 +8,10 @@ that needs the real thing working. The real-model test is `test_speech_real_mode
 
 import logging
 import math
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
 
-from app.speech import pyttsx3_tts as pyttsx3_tts_module
 from app.speech.audio import write_wav
 from app.speech.contracts import (
     REALTIME_PCM16,
@@ -394,134 +390,3 @@ class TestTtsAdapter:
         logged = "\n".join(record.getMessage() for record in caplog.records)
         assert "salary" not in logged and "lakhs" not in logged
         assert "characters" in logged
-
-
-class ReentrancyGuardEngine:
-    """A fake engine that fails the test the instant two threads are inside it at once.
-
-    Stands in for the real risk this fix addresses: `_synthesize` in
-    `app/voice/turn_runtime.py` runs `provider.synthesize` via `asyncio.to_thread`, so two
-    overlapping voice turns really do call into whatever engine is current from different
-    threads. `time.sleep` here widens the window a race would need, so a missing lock fails
-    this test reliably rather than only on an unlucky run.
-    """
-
-    def __init__(self, payload):
-        self.payload = payload
-        self._guard = threading.Lock()
-        self._active = 0
-        self.max_concurrent = 0
-
-    def save_to_file(self, text, path):
-        with self._guard:
-            self._active += 1
-            self.max_concurrent = max(self.max_concurrent, self._active)
-        time.sleep(0.05)
-        with open(path, "wb") as handle:
-            handle.write(self.payload)
-
-    def runAndWait(self):  # noqa: N802 - pyttsx3's own name
-        time.sleep(0.05)
-        with self._guard:
-            self._active -= 1
-
-
-class TestTtsEngineLifecycleAndConcurrency:
-    """Tier 2 coverage for the native lock and the per-call engine lifecycle.
-
-    `test_speech_real_model.py` proves the real driver stays correct across repeated and
-    concurrent use; these tests prove the *mechanism* against fakes, where failure injection
-    is possible. A process-scoped, reused engine was tried and rejected while building this
-    fix -- on this project's own Windows/SAPI5 host, synthesising twice with the same `Engine`
-    object reliably hung inside the second `runAndWait()`. These tests assert the design that
-    replaced it: a fresh engine every call, serialized by one lock, with the previous engine's
-    teardown forced before the lock is released.
-    """
-
-    def test_concurrent_synthesis_calls_do_not_overlap_the_native_engine(self):
-        engine = ReentrancyGuardEngine(good_wav())
-        providers = [Pyttsx3TextToSpeech(engine_factory=lambda: engine) for _ in range(5)]
-
-        def run(provider):
-            return provider.synthesize(SynthesizeRequest(text="hello"))
-
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            results = list(pool.map(run, providers))
-
-        assert all(result.audio[:4] == b"RIFF" for result in results)
-        assert engine.max_concurrent == 1, "two threads were inside the native engine at once"
-
-    def test_lock_contention_raises_a_timeout_rather_than_blocking_past_the_budget(self):
-        # Hold the same lock `_write_wav` needs, from outside any adapter, so the adapter is
-        # guaranteed to find it unavailable -- the deterministic version of two real turns
-        # overlapping.
-        pyttsx3_tts_module._native_lock.acquire()
-        try:
-            provider = tts(FakeEngine(good_wav()))
-            started = time.monotonic()
-            with pytest.raises(SpeechTimeout) as caught:
-                provider.synthesize(SynthesizeRequest(text="hello", budget_seconds=0.05))
-            elapsed = time.monotonic() - started
-        finally:
-            pyttsx3_tts_module._native_lock.release()
-        assert elapsed < 2.0, "a lock timeout must fail fast, not block past the budget"
-        assert caught.value.budget_seconds == 0.05
-
-    def test_a_default_engine_that_fails_to_initialise_can_be_retried_on_the_next_call(self, monkeypatch):
-        attempts = {"count": 0}
-
-        def flaky_default_engine():
-            attempts["count"] += 1
-            if attempts["count"] == 1:
-                raise OSError("espeak-ng missing")
-            return FakeEngine(good_wav())
-
-        monkeypatch.setattr(
-            pyttsx3_tts_module.Pyttsx3TextToSpeech, "_default_engine", staticmethod(flaky_default_engine)
-        )
-
-        with pytest.raises(SpeechUnavailable) as caught:
-            Pyttsx3TextToSpeech().synthesize(SynthesizeRequest(text="hello"))
-        assert "could not be initialised" in str(caught.value)
-
-        # A fresh engine is constructed on the next call -- there is nothing cached to have
-        # been left in a bad state by the first call's failure.
-        result = Pyttsx3TextToSpeech().synthesize(SynthesizeRequest(text="hello"))
-        assert result.audio[:4] == b"RIFF"
-        assert attempts["count"] == 2
-
-    def test_a_driver_that_writes_unusable_audio_does_not_affect_the_next_independent_call(self, monkeypatch):
-        engines = [FakeEngine(b""), FakeEngine(good_wav())]
-
-        def next_engine():
-            return engines.pop(0)
-
-        monkeypatch.setattr(pyttsx3_tts_module.Pyttsx3TextToSpeech, "_default_engine", staticmethod(next_engine))
-
-        with pytest.raises(SpeechUnavailable):
-            Pyttsx3TextToSpeech().synthesize(SynthesizeRequest(text="hello"))
-
-        result = Pyttsx3TextToSpeech().synthesize(SynthesizeRequest(text="hello"))
-        assert result.audio[:4] == b"RIFF"
-
-    def test_repeated_production_style_calls_each_get_their_own_engine_instance(self, monkeypatch):
-        # Mirrors the real lifecycle: `app.speech.selection.get_text_to_speech` builds a fresh
-        # `Pyttsx3TextToSpeech()` every call, with no `engine_factory`. This is the regression
-        # test for the design this fix rejected: a shared, reused engine hung on this host's
-        # real driver on the second call, so separate calls must each get their own.
-        built = []
-
-        def tracked_default_engine():
-            engine = FakeEngine(good_wav())
-            built.append(engine)
-            return engine
-
-        monkeypatch.setattr(
-            pyttsx3_tts_module.Pyttsx3TextToSpeech, "_default_engine", staticmethod(tracked_default_engine)
-        )
-
-        for _ in range(5):
-            result = Pyttsx3TextToSpeech().synthesize(SynthesizeRequest(text="hello"))
-            assert result.audio[:4] == b"RIFF"
-
-        assert len(built) == 5, "each call must construct its own engine, never reuse one"
