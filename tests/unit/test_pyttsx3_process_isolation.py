@@ -76,6 +76,18 @@ class TestWorkerTimeout:
             provider.synthesize(SynthesizeRequest(text="hello", budget_seconds=0.3))
         assert caught.value.budget_seconds == 0.3
 
+    def test_a_per_worker_timeout_reports_the_per_worker_limit_not_the_request_budget(self):
+        # The per-worker cap (0.5s) is far tighter than the request budget (60s), so it is the
+        # limit that fires, and the error must name it. The old message always quoted the
+        # request budget -- why CI run 51829769968's spurious timeout read as "exceeded its 60s
+        # budget after 1.3s", like a deadline-calculation bug.
+        provider = _provider("hanging_engine", worker_timeout_seconds=0.5)
+        with pytest.raises(SpeechTimeout) as caught:
+            provider.synthesize(SynthesizeRequest(text="hello", budget_seconds=60.0))
+        assert caught.value.budget_seconds == 0.5
+        assert caught.value.elapsed_seconds >= 0.45
+        assert "0.5s budget" in str(caught.value)
+
 
 class TestWorkerCrash:
     def test_a_crashed_worker_is_reported_as_failed_not_hung_forever(self):

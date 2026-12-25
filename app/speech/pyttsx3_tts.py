@@ -365,7 +365,14 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         if status == _STATUS_CANCELLED:
             raise SpeechCancelled(self.name, "waiting for a worker slot")
         if status == _STATUS_TIMEOUT:
-            raise SpeechTimeout(self.name, deadline.elapsed_seconds, deadline.budget_seconds)
+            # The per-worker cap when that is the limit that fired (see
+            # `_run_worker_to_completion`); otherwise the request's own budget, which is also
+            # what a timed-out wait for a worker slot ran out of.
+            raise SpeechTimeout(
+                self.name,
+                payload.get("elapsed_seconds", deadline.elapsed_seconds),
+                payload.get("limit_seconds", deadline.budget_seconds),
+            )
         if status == _STATUS_CRASHED:
             raise SpeechFailed(self.name, payload["message"])
         if status == pyttsx3_worker.STATUS_UNAVAILABLE:
@@ -493,10 +500,20 @@ class Pyttsx3TextToSpeech(TextToSpeech):
                 None,
             )
 
-        remaining = min(self._worker_timeout_seconds, max(0.0, deadline.budget_seconds - deadline.elapsed_seconds))
+        budget_left = max(0.0, deadline.budget_seconds - deadline.elapsed_seconds)
+        remaining = min(self._worker_timeout_seconds, budget_left)
+        wait_started = time.monotonic()
         exited = _wait_for_exit(proc, remaining)
         timed_out = not exited
+        timeout_payload: dict = {}
         if timed_out:
+            if self._worker_timeout_seconds < budget_left:
+                # The per-worker cap ran out, not the request's budget: name that limit, so the
+                # error never cites a budget this request never reached ("60s budget after 10s").
+                timeout_payload = {
+                    "limit_seconds": self._worker_timeout_seconds,
+                    "elapsed_seconds": time.monotonic() - wait_started,
+                }
             # SIGTERM/TerminateProcess first: lets the OS release the process's own
             # handles (the native driver's library handles included) rather than
             # assuming the worst immediately.
@@ -519,7 +536,7 @@ class Pyttsx3TextToSpeech(TextToSpeech):
         )
 
         if timed_out:
-            return _STATUS_TIMEOUT, {}, diagnostics
+            return _STATUS_TIMEOUT, timeout_payload, diagnostics
 
         try:
             status, payload = result_queue.get(timeout=_RESULT_QUEUE_DRAIN_TIMEOUT_SECONDS)
