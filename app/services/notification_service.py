@@ -34,12 +34,66 @@ _EVIDENCE_COVERAGE_MILESTONES = [50, 70, 85, 95]
 _NOTABLE_EVIDENCE_STATES = {"strong", "verified"}
 
 
-def enqueue(db: Session, profile_id: int, kind: str, title: str, body: str) -> None:
+def enqueue(
+    db: Session, profile_id: int, kind: str, title: str, body: str, *, reference_id: Optional[int] = None
+) -> None:
     """Adds the row but deliberately does not commit -- every call site below fires from
     inside a function that already commits its own write, so the notification rides along in
     that same transaction rather than risking a partial commit if something after this line
-    fails."""
-    db.add(NotificationEvent(profile_id=profile_id, kind=kind, title=title, body=body))
+    fails.
+
+    reference_id is keyword-only and defaults to None, so every caller written before
+    notification_events.reference_id existed keeps writing exactly what it wrote before."""
+    db.add(NotificationEvent(profile_id=profile_id, kind=kind, title=title, body=body, reference_id=reference_id))
+
+
+# TALVIORA AI M4 Phase 3 -- reminder lifecycle events. These are sync signals as much as
+# notices: the device that made the change already acted on its own API response, and every
+# other signed-in device treats one of these as "reconcile now" against
+# GET /job-applications/reminders/active, which stays the authority (an ack from one device
+# marks the row delivered for all of them, so no device may depend on seeing a given event).
+# Reschedule, snooze and delete deliberately emit nothing: reconciliation already carries them.
+REMINDER_CREATED = "reminder_created"
+REMINDER_COMPLETED = "reminder_completed"
+REMINDER_CANCELLED = "reminder_cancelled"
+REMINDER_EVENT_KINDS = (REMINDER_CREATED, REMINDER_COMPLETED, REMINDER_CANCELLED)
+
+_REMINDER_EVENT_TITLES = {
+    REMINDER_CREATED: "Reminder set",
+    REMINDER_COMPLETED: "Reminder completed",
+    REMINDER_CANCELLED: "Reminder cancelled",
+}
+_TITLE_LIMIT = 200  # notification_events.title is String(200)
+_BODY_LIMIT = 500  # notification_events.body is String(500)
+
+
+def _fit(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
+
+
+def enqueue_reminder_event(
+    db: Session,
+    *,
+    kind: str,
+    profile_id: int,
+    reminder_id: int,
+    reminder_title: str,
+    role_title: str,
+    company_name: str,
+) -> None:
+    """The single way a reminder event is written, so reference_id is always the reminder's id
+    and the wording cannot drift between call sites. Same no-commit contract as [enqueue]: the
+    caller's own transaction carries the event together with the state change it reports."""
+    if kind not in REMINDER_EVENT_KINDS:
+        raise ValueError(f"not a reminder event kind: {kind}")
+    enqueue(
+        db,
+        profile_id,
+        kind=kind,
+        title=_fit(_REMINDER_EVENT_TITLES[kind], _TITLE_LIMIT),
+        body=_fit(f"{reminder_title} \u00b7 {role_title} at {company_name}", _BODY_LIMIT),
+        reference_id=reminder_id,
+    )
 
 
 def get_pending(db: Session, profile_id: int) -> List[NotificationEvent]:

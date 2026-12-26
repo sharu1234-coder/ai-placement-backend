@@ -7,7 +7,7 @@ inline query here, so the rule lives in exactly one place.
 """
 
 import datetime
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -459,21 +459,33 @@ def get_status_history(db: Session, profile_id: int, application_id: int) -> lis
     )
 
 
-def delete_job_application(db: Session, profile_id: int, application_id: int) -> list[int]:
+class DeletedApplicationChildren(NamedTuple):
+    reminder_ids: list[int]
+    interview_ids: list[int]
+
+
+def delete_job_application(db: Session, profile_id: int, application_id: int) -> DeletedApplicationChildren:
     """Delete an application and everything nested under it, in an explicit, FK-safe order --
     matching this codebase's convention of never relying on ondelete="CASCADE" (see
     app/models/job_application.py).
 
-    Returns the ids of every reminder that was deleted, so the API layer can hand them back to
-    the client: Phase 1 Revision 1 correction 8 / Revision 2 section 5.3.2 -- a DB-level delete
-    has no way to reach into an Android device's AlarmManager, so the client needs an
-    authoritative list of which local alarms to cancel.
+    Returns the ids of every reminder and interview that was deleted, so the API layer can hand
+    them back to the client: Phase 1 Revision 1 correction 8 / Revision 2 section 5.3.2 -- a
+    DB-level delete has no way to reach into an Android device's AlarmManager, so the client
+    needs an authoritative list of which local alarms to cancel (M4 Phase 3 arms one ahead of
+    each upcoming interview as well as for each reminder).
     """
     application = get_job_application(db, profile_id, application_id)
     reminder_ids = [
         row.id
         for row in db.query(ApplicationReminder.id)
         .filter(ApplicationReminder.job_application_id == application.id)
+        .all()
+    ]
+    interview_ids = [
+        row.id
+        for row in db.query(ApplicationInterview.id)
+        .filter(ApplicationInterview.job_application_id == application.id)
         .all()
     ]
     db.query(ApplicationInterview).filter(ApplicationInterview.job_application_id == application.id).delete(
@@ -487,4 +499,4 @@ def delete_job_application(db: Session, profile_id: int, application_id: int) ->
     ).delete(synchronize_session=False)
     db.delete(application)
     db.commit()
-    return reminder_ids
+    return DeletedApplicationChildren(reminder_ids=reminder_ids, interview_ids=interview_ids)

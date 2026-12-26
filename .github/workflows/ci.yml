@@ -221,6 +221,11 @@ jobs:
       # again: its concurrency test races uploads against a profile sitting above the resume
       # cap, exercising the same arbitration this job exists to check rather than the
       # SQLite-serialised stand-in.
+      #
+      # test_job_application_reminder_concurrency.py (M4 Phase 3) races complete/cancel on one
+      # reminder. Its guarantee -- one winner, one feed event -- rests on a conditional UPDATE
+      # that PostgreSQL arbitrates with row locks and a WHERE re-check, which SQLite's single
+      # write lock does not exercise.
       - name: Run API and claim-concurrency tests against PostgreSQL
         env:
           TEST_DATABASE_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/aiplacement_test
@@ -240,6 +245,7 @@ jobs:
           pytest -q tests/api tests/unit/test_business_claim.py
           tests/unit/test_resume_slot_claims.py tests/unit/test_resume_slot_overflow.py
           tests/unit/test_job_application_duplicate_claim.py
+          tests/unit/test_job_application_reminder_concurrency.py
           --junitxml=reports/junit-postgres.xml
 
       # Both halves of the compatibility contract tests/unit/test_pg_client_args.py asserts: the

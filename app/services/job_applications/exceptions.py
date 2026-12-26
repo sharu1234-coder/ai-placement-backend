@@ -44,6 +44,42 @@ class InvalidUrlError(JobApplicationError):
     pass
 
 
+class ReminderNotFoundError(JobApplicationError):
+    pass
+
+
+class InterviewNotFoundError(JobApplicationError):
+    pass
+
+
+class ReminderNotActiveError(JobApplicationError):
+    """A lifecycle action that needs a pending or snoozed reminder reached a completed or
+    cancelled one. Completed and cancelled are terminal: they are the reminder's history, and
+    rescheduling one would resurrect an alarm the student already finished with."""
+
+
+class TooManyActiveRemindersError(JobApplicationError):
+    pass
+
+
+class InvalidScheduleError(JobApplicationError):
+    """A due/snooze/interview time outside the window this feature accepts. Raised as a 422,
+    the same class of error as a malformed field, because it is one."""
+
+
+class InvalidPeriodError(JobApplicationError):
+    """An analytics period that is empty, reversed, or longer than the service accepts."""
+
+
+class InterviewNotCancellableError(JobApplicationError):
+    """Cancelling an interview whose outcome is already recorded (passed, failed, no_show)."""
+
+
+class NextActionNotCurrentError(JobApplicationError):
+    """A dismissal named a recommendation that is not being made right now, or whose inputs
+    have changed since the client last saw it (the fingerprint no longer matches)."""
+
+
 class DuplicateActiveApplicationError(JobApplicationError):
     """Raised when uq_job_application_active_per_listing (Phase 1 section 3) rejects a second
     concurrently active application against the same listing. existing_application_id lets the

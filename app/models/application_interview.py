@@ -12,7 +12,23 @@ from app.database.base import Base
 # share the word "interview" but not a schema, a route prefix, or this list: this one
 # describes a real, scheduled, human interview nested under one application, and the other
 # is an AI practice session with no application behind it at all.
-APPLICATION_INTERVIEW_TYPES = ("phone_screen", "technical", "behavioral", "panel", "final", "other")
+#
+# M4 Phase 3 added hr, managerial and assessment, the formats the Phase 3 specification names
+# that the Phase 2 list lacked. Additive only: phone_screen, panel and final stay valid because
+# rows may already hold them, and the column is a plain String(20) with no CHECK constraint, so
+# no migration is involved. "assessment" here is the round's format (an aptitude or coding test
+# scheduled as one round); the "online_assessment" mode below is how a round is delivered.
+APPLICATION_INTERVIEW_TYPES = (
+    "phone_screen",
+    "technical",
+    "hr",
+    "managerial",
+    "behavioral",
+    "assessment",
+    "panel",
+    "final",
+    "other",
+)
 APPLICATION_INTERVIEW_MODES = ("phone", "video", "onsite", "online_assessment")
 APPLICATION_INTERVIEW_OUTCOMES = ("pending", "passed", "failed", "cancelled", "no_show")
 
