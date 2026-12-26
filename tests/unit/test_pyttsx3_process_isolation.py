@@ -17,7 +17,11 @@ and resource cleanup -- using the `engine_factory_ref` seam built for exactly th
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
+import multiprocessing.connection
+import os
+import sys
 import tempfile
 import threading
 import time
@@ -71,6 +75,18 @@ class TestWorkerTimeout:
         with pytest.raises(SpeechTimeout) as caught:
             provider.synthesize(SynthesizeRequest(text="hello", budget_seconds=0.3))
         assert caught.value.budget_seconds == 0.3
+
+    def test_a_per_worker_timeout_reports_the_per_worker_limit_not_the_request_budget(self):
+        # The per-worker cap (0.5s) is far tighter than the request budget (60s), so it is the
+        # limit that fires, and the error must name it. The old message always quoted the
+        # request budget -- why CI run 51829769968's spurious timeout read as "exceeded its 60s
+        # budget after 1.3s", like a deadline-calculation bug.
+        provider = _provider("hanging_engine", worker_timeout_seconds=0.5)
+        with pytest.raises(SpeechTimeout) as caught:
+            provider.synthesize(SynthesizeRequest(text="hello", budget_seconds=60.0))
+        assert caught.value.budget_seconds == 0.5
+        assert caught.value.elapsed_seconds >= 0.45
+        assert "0.5s budget" in str(caught.value)
 
 
 class TestWorkerCrash:
@@ -129,6 +145,122 @@ class TestConcurrencyLimit:
         a = _provider("slow_valid_engine", max_workers=1)
         b = _provider("slow_valid_engine", max_workers=1)
         assert a._slot is not b._slot
+
+
+def _spawn_popen_class() -> type:
+    """The `Popen` class behind a `spawn`-context process on this platform."""
+    if sys.platform == "win32":
+        from multiprocessing import popen_spawn_win32 as popen_module
+    else:
+        from multiprocessing import popen_spawn_posix as popen_module
+    return popen_module.Popen
+
+
+class TestFinishedWorkerIsNeverReportedAsHung:
+    """Regression for post-merge CI run 51829769968 (Linux): "exceeded its 60s budget after 1.3s".
+
+    `TestConcurrencyLimit`'s first test failed there because a worker that had already finished
+    was classified as timed out. On POSIX, `multiprocessing` reports a finished child as still
+    running once another thread has collected its exit status -- and every `Process.start()`
+    (a queued request taking a freed slot) and `multiprocessing.active_children()` collects the
+    status of every finished child. See `pyttsx3_tts._wait_for_exit`.
+    """
+
+    def test_a_finished_worker_whose_status_still_reads_as_running_returns_its_audio(self, caplog):
+        # The platform-neutral form of that failure: status collection keeps answering "still
+        # running" for a worker that has in fact exited -- what `Popen.wait()` and `poll()`
+        # return on POSIX once another thread has collected the status. Runs on Windows too,
+        # where the real race (the next test) cannot happen.
+        caplog.set_level(logging.DEBUG, logger="app.speech.pyttsx3_tts")
+        provider = _provider("slow_valid_engine")
+        popen_class = _spawn_popen_class()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(popen_class, "wait", lambda self, timeout=None: None)
+            patch.setattr(popen_class, "poll", lambda self, *args: None)
+            speech = provider.synthesize(SynthesizeRequest(text="hello"))
+
+        assert speech.audio[:4] == b"RIFF"
+        diagnostics = provider.last_worker_diagnostics
+        assert diagnostics is not None
+        assert diagnostics.timed_out is False
+        assert "still alive" not in caplog.text
+        assert "collected by another thread" in caplog.text
+        # Status collection restored: the worker is collected normally and nothing is left over.
+        assert multiprocessing.active_children() == []
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="POSIX-only race: Windows waits on a process handle and never collects another thread's child",
+    )
+    def test_a_worker_collected_by_a_concurrent_sweep_returns_its_audio(self, monkeypatch, caplog):
+        # The real race, made deterministic. The moment this thread sees its worker's sentinel
+        # ready, a second thread sweeps finished children the way a queued request's
+        # `Process.start()` does, collects the worker's exit status, and is held just before
+        # publishing it -- the window CI hit by chance. Nothing is faked: the collection, the
+        # ECHILD it causes, and the stdlib's "still running" answer are all real.
+        caplog.set_level(logging.DEBUG, logger="app.speech.pyttsx3_tts")
+        provider = _provider("slow_valid_engine")
+        adapter_thread = threading.current_thread()
+        real_wait = multiprocessing.connection.wait
+        real_waitpid = os.waitpid
+        worker_pid: list[int] = []
+        collected = threading.Event()  # the sweep holds the worker's collected exit status
+        publish = threading.Event()  # lets the sweep publish it and finish
+        sweepers: list[threading.Thread] = []
+        alive_in_window: list[bool] = []
+
+        def sweep() -> None:
+            give_up = time.monotonic() + 10.0
+            while not collected.is_set() and time.monotonic() < give_up:
+                multiprocessing.active_children()  # the same `_cleanup()` every `Process.start()` runs
+                time.sleep(0.001)
+
+        def held_waitpid(pid: int, options: int) -> tuple[int, int]:
+            result = real_waitpid(pid, options)
+            if threading.current_thread() is not adapter_thread and worker_pid and result[0] == worker_pid[0]:
+                collected.set()
+                publish.wait(timeout=30.0)
+            return result
+
+        def staged_wait(object_list, timeout=None):
+            ready = real_wait(object_list, timeout)
+            if sweepers or not ready or threading.current_thread() is not adapter_thread:
+                return ready
+            sentinels = [obj for obj in object_list if isinstance(obj, int)]
+            if len(sentinels) != 1:
+                return ready
+            # Read directly: `active_children()` would itself collect the worker's status.
+            workers = [p for p in list(multiprocessing.process._children) if p.sentinel == sentinels[0]]
+            if len(workers) != 1:
+                return ready
+            worker_pid.append(workers[0].pid)
+            sweeper = threading.Thread(target=sweep, daemon=True)
+            sweepers.append(sweeper)
+            sweeper.start()
+            assert collected.wait(timeout=10.0), "the sweep never collected the worker's exit status"
+            # The stdlib's own answer inside the window: what the pre-fix adapter's
+            # `join()`/`is_alive()` check read, and turned into a timeout.
+            alive_in_window.append(workers[0].is_alive())
+            return ready
+
+        monkeypatch.setattr(multiprocessing.connection, "wait", staged_wait)
+        monkeypatch.setattr(os, "waitpid", held_waitpid)
+        try:
+            speech = provider.synthesize(SynthesizeRequest(text="hello"))
+        finally:
+            publish.set()
+            for sweeper in sweepers:
+                sweeper.join(timeout=10.0)
+
+        assert sweepers, "the race was never staged: the adapter never waited on its worker's sentinel"
+        assert alive_in_window == [True], "inside the window the stdlib should report the finished worker as running"
+        assert speech.audio[:4] == b"RIFF"
+        diagnostics = provider.last_worker_diagnostics
+        assert diagnostics is not None
+        assert diagnostics.timed_out is False
+        assert "still alive" not in caplog.text
+        assert "collected by another thread" in caplog.text
+        assert multiprocessing.active_children() == []
 
 
 class TestCancellation:
