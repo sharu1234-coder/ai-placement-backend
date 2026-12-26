@@ -337,7 +337,9 @@ class TestJobApplicationLifecycle:
         application_id = _create_application(client, auth_headers).json()["id"]
         resp = client.delete(f"/job-applications/{application_id}", headers=auth_headers)
         assert resp.status_code == 200
-        assert resp.json() == {"deleted_reminder_ids": []}
+        # M4 Phase 3 added deleted_interview_ids (additive) so a device can cancel interview
+        # alarms too; the non-empty case is in test_job_application_reminders.py.
+        assert resp.json() == {"deleted_reminder_ids": [], "deleted_interview_ids": []}
         assert client.get(f"/job-applications/{application_id}", headers=auth_headers).status_code == 404
 
     def test_deleting_another_students_application_is_a_404(self, client, auth_headers, other_auth_headers):
