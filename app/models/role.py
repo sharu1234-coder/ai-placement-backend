@@ -45,7 +45,9 @@ class Role(Base):
 
     # --- M5.1 role identity metadata. All additive, all defaulted: an untouched row reads
     # --- exactly as it did before this milestone.
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default=ROLE_STATUS_ACTIVE, server_default="active")
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, index=True, default=ROLE_STATUS_ACTIVE, server_default="active"
+    )
 
     # Self-referential: the surviving role a deprecated duplicate redirects to. NULL for every
     # role that is itself canonical. Never chained -- a canonical target must not itself be
