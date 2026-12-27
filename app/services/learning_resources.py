@@ -281,7 +281,6 @@ def resources_for_role(
     role whose requirements include skills nothing has been curated for must say so, rather
     than quietly returning a shorter list that looks complete.
     """
-    from app.models.role import Role
     from app.models.role_skill_weight_source import RoleSkillWeightSource
     from app.services import role_identity
 
