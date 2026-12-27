@@ -2,7 +2,7 @@ import datetime
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
@@ -13,11 +13,16 @@ from app.models.certification import Certification
 from app.models.education import Education
 from app.models.experience import Experience
 from app.models.project import Project
-from app.models.role import Role
+from app.models.role import ROLE_STATUS_DEPRECATED, ROLE_STATUS_NOT_A_ROLE, Role
+from app.models.role_skill_weight import RoleSkillWeight
+from app.models.role_skill_weight_source import RoleSkillWeightSource
 from app.models.skill import Skill
+from app.models.skill_vocabulary import SkillVocabulary
 from app.models.user import User
 from app.schemas.profile import (
     RoleRead,
+    RoleRequirementSkillRead,
+    RoleRequirementsRead,
     RoleSelectRequest,
     SecondaryRoleSelectRequest,
     StudentProfileRead,
@@ -36,7 +41,7 @@ from app.schemas.profile_items import (
     SkillRead,
 )
 from app.schemas.user import AccountDeleteRequest
-from app.services import idempotency
+from app.services import idempotency, role_identity
 from app.services.account_service import delete_account
 from app.services.profile_service import get_or_create_profile, profile_read
 from app.storage.provider import StorageProvider, get_storage_provider
@@ -58,8 +63,141 @@ def _delete_owned(db: Session, model, item_id: int, profile_id: int) -> None:
 
 
 @router.get("/roles", response_model=list[RoleRead])
-def list_roles(db: Session = Depends(get_db)) -> list[Role]:
-    return db.query(Role).order_by(Role.name).all()
+def list_roles(
+    db: Session = Depends(get_db),
+    measurable: Optional[bool] = Query(
+        None,
+        description="true returns only roles that have weights to measure against.",
+    ),
+    include_non_roles: bool = Query(
+        True,
+        description="false excludes the category/industry rows that were seeded into this table.",
+    ),
+    include_deprecated: bool = Query(
+        True, description="false excludes duplicates that redirect to a canonical role."
+    ),
+) -> list[RoleRead]:
+    """The role catalog.
+
+    Every filter is opt-in and every default preserves the original behaviour exactly: with no
+    query parameters this returns the same rows, in the same order, as it did before M5.1. That
+    matters because the Android role picker calls it with no parameters
+    (data/remote/UsersApi.kt), so hiding "Core Engineering", "Consulting", "Finance" or
+    "Investment Banking" from it is a user-visible change and therefore an explicit product
+    decision, not a silent side effect of this milestone.
+
+    `measurable` is answered from the data in one aggregate query rather than per role -- this
+    endpoint returns the whole catalog, so a per-role check would be an N+1 behind the role
+    picker.
+    """
+    query = db.query(Role)
+    if not include_non_roles:
+        query = query.filter(Role.status != ROLE_STATUS_NOT_A_ROLE)
+    if not include_deprecated:
+        query = query.filter(Role.status != ROLE_STATUS_DEPRECATED)
+    roles = query.order_by(Role.name).all()
+
+    # One query for the whole catalog: which roles have at least one weight at their own active
+    # version. Falls back to the legacy table for a role whose active version was never curated,
+    # matching skill_graph.get_versioned_role_skill_weights.
+    versioned = {
+        row[0]
+        for row in db.query(RoleSkillWeightSource.role_id)
+        .join(Role, Role.id == RoleSkillWeightSource.role_id)
+        .filter(RoleSkillWeightSource.version == Role.active_weight_version)
+        .distinct()
+        .all()
+    }
+    legacy = {row[0] for row in db.query(RoleSkillWeight.role_id).distinct().all()}
+
+    def _measurable(role: Role) -> bool:
+        if role.status == ROLE_STATUS_NOT_A_ROLE:
+            return False
+        target_id = role.canonical_role_id or role.id
+        return target_id in versioned or target_id in legacy
+
+    results = []
+    for role in roles:
+        is_measurable = _measurable(role)
+        if measurable is True and not is_measurable:
+            continue
+        if measurable is False and is_measurable:
+            continue
+        payload = RoleRead.model_validate(role)
+        payload.measurable = is_measurable
+        payload.insufficient_data = not is_measurable
+        results.append(payload)
+    return results
+
+
+@router.get("/roles/{role_id}/requirements", response_model=RoleRequirementsRead)
+def get_role_requirements(role_id: int, db: Session = Depends(get_db)) -> RoleRequirementsRead:
+    """What a role requires, with the provenance and confidence of every weight.
+
+    A deprecated duplicate answers 200 with the canonical role's requirements and
+    `role.canonical_role_id` populated, rather than a redirect: the Android client uses Retrofit
+    and would need redirect handling it does not have, and a 200 that names where the answer
+    came from is more useful than a 3xx anyway.
+
+    A role with no curated weights answers 200 with an empty `skills` list and
+    `insufficient_data=True`. That is the honest shape -- the same reason
+    career_twin_service publishes None rather than 0 for an evidence-coverage figure it cannot
+    compute: an empty requirement set presented as fact would read as "this role needs nothing".
+    """
+    role = db.query(Role).filter(Role.id == role_id).first()
+    if role is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found")
+
+    target = role_identity.canonical_role(db, role)
+    rows = (
+        db.query(RoleSkillWeightSource, SkillVocabulary.key)
+        .join(SkillVocabulary, SkillVocabulary.id == RoleSkillWeightSource.canonical_skill_id)
+        .filter(
+            RoleSkillWeightSource.role_id == target.id,
+            RoleSkillWeightSource.version == target.active_weight_version,
+        )
+        .order_by(RoleSkillWeightSource.weight.desc(), RoleSkillWeightSource.skill_name)
+        .all()
+    )
+
+    payload_role = RoleRead.model_validate(role)
+    if not rows or role.status == ROLE_STATUS_NOT_A_ROLE:
+        payload_role.measurable = False
+        payload_role.insufficient_data = True
+        return RoleRequirementsRead(role=payload_role, insufficient_data=True, skills=[])
+
+    payload_role.measurable = True
+    payload_role.insufficient_data = False
+    first = rows[0][0]
+    return RoleRequirementsRead(
+        role=payload_role,
+        version=first.version,
+        provenance=first.provenance,
+        observed_at=first.observed_at,
+        # The weakest band across the set, not the strongest: a requirement set is only as
+        # trustworthy as its least-evidenced skill.
+        confidence_band=_weakest_band([row[0].confidence_band for row in rows]),
+        insufficient_data=False,
+        skills=[
+            RoleRequirementSkillRead(
+                skill=source.skill_name,
+                canonical_key=canonical_key,
+                weight=source.weight,
+                assessment_type=source.assessment_type,
+                provenance=source.provenance,
+                confidence_band=source.confidence_band,
+                evidence_notes=source.evidence_notes,
+            )
+            for source, canonical_key in rows
+        ],
+    )
+
+
+def _weakest_band(bands: list[str]) -> str:
+    for band in ("low", "medium", "high"):
+        if band in bands:
+            return band
+    return "low"
 
 
 @router.get("/users/me", response_model=StudentProfileRead)

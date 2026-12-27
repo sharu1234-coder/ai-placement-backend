@@ -1,3 +1,4 @@
+import datetime
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -6,12 +7,65 @@ ExperienceLevel = Literal["beginner", "intermediate", "advanced"]
 
 
 class RoleRead(BaseModel):
+    """The role catalog entry.
+
+    The first four fields are the original contract and are unchanged. Everything below was
+    added by M5.1 and is optional with a default, so the response shape is a superset of what
+    it was: the Android client sets `ignoreUnknownKeys = true` (data/remote/ApiJson.kt, whose
+    own comment says it exists so "the backend can add a response field without breaking older
+    clients"), and its RoleDto declares only the original four.
+    """
+
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     name: str
     category: Optional[str]
     description: Optional[str]
+
+    # active | deprecated | not_a_role. See models/role.py for what each means.
+    status: str = "active"
+    # Set only on a deprecated duplicate: the surviving role reads redirect to.
+    canonical_role_id: Optional[int] = None
+    # Binds Career Path's ROLE_FAMILIES to this row.
+    family_key: Optional[str] = None
+    # Whether this role has any weights to measure a student against. None when the caller did
+    # not ask for it -- distinct from False, which is a measured absence.
+    measurable: Optional[bool] = None
+    # The honest inverse of `measurable`, named the way the product talks about it.
+    insufficient_data: Optional[bool] = None
+
+
+class RoleRequirementSkillRead(BaseModel):
+    """One weighted skill of a role, with the provenance of its weight."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    skill: str
+    canonical_key: Optional[str] = None
+    weight: float
+    assessment_type: str
+    provenance: str
+    confidence_band: str
+    evidence_notes: Optional[str] = None
+
+
+class RoleRequirementsRead(BaseModel):
+    """What a role requires, and how much the answer is worth.
+
+    `insufficient_data` is the load-bearing field. A role with no curated weights returns an
+    empty `skills` list and `insufficient_data=True` rather than a confident-looking empty
+    requirement set -- the same discipline career_twin_service applies when it declines to
+    publish an evidence-coverage figure it cannot compute.
+    """
+
+    role: RoleRead
+    version: Optional[int] = None
+    provenance: Optional[str] = None
+    observed_at: Optional[datetime.date] = None
+    confidence_band: Optional[str] = None
+    insufficient_data: bool
+    skills: List[RoleRequirementSkillRead]
 
 
 class RoleSelectRequest(BaseModel):
