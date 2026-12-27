@@ -69,7 +69,7 @@ def _owned_task(db: Session, profile_id: int, task_id: int) -> RoadmapTask:
     return task
 
 
-def _offered_resource(db: Session, resource_id: int) -> LearningResource:
+def offered_resource(db: Session, resource_id: int) -> LearningResource:
     """A resource that may still be shown to a student.
 
     A row the checker found gone, or a maintainer disabled, is treated as absent for every
@@ -128,7 +128,7 @@ def set_progress(
     if state not in PROGRESS_STATES:
         raise InvalidProgressStateError(f"Unknown progress state: {state!r}")
 
-    _offered_resource(db, resource_id)
+    offered_resource(db, resource_id)
     if roadmap_task_id is not None:
         # Proven before it is stored. A foreign key would happily accept a stranger's task id.
         _owned_task(db, profile_id, roadmap_task_id)
@@ -171,7 +171,7 @@ def record_access(
     moves NOT_STARTED to IN_PROGRESS and otherwise leaves the state alone -- it will not revive
     a PAUSED row, will not undo a COMPLETED one, and never touches the roadmap task's status.
     """
-    _offered_resource(db, resource_id)
+    offered_resource(db, resource_id)
     if roadmap_task_id is not None:
         _owned_task(db, profile_id, roadmap_task_id)
 

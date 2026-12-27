@@ -35,6 +35,7 @@ from app.api.interviews import router as interviews_router
 from app.api.job_applications import companies_router, job_applications_router, recruiter_contacts_router
 from app.api.job_hunt import router as job_hunt_router
 from app.api.jobs import router as jobs_router
+from app.api.learning import router as learning_router
 from app.api.legal import router as legal_router
 from app.api.missions import router as missions_router
 from app.api.next_best_action import router as next_best_action_router
@@ -154,6 +155,7 @@ app.include_router(assessments_router, dependencies=_app_check_dep)
 app.include_router(interviews_router, dependencies=_app_check_dep)
 app.include_router(conversations_router, dependencies=_app_check_dep)
 app.include_router(roadmap_router, dependencies=_app_check_dep)
+app.include_router(learning_router, dependencies=_app_check_dep)
 app.include_router(progress_router, dependencies=_app_check_dep)
 app.include_router(legal_router)
 app.include_router(placement_alarm_router, dependencies=_app_check_dep)
