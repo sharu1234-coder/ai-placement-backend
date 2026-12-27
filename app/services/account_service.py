@@ -37,6 +37,7 @@ from app.models.job_preparation_plan import JobPreparationPlan
 from app.models.job_resume_analysis import JobResumeAnalysis
 from app.models.job_saved_search import JobSavedSearch
 from app.models.job_search_profile import JobSearchProfile
+from app.models.learning_progress import LearningProgress
 from app.models.mission import Mission
 from app.models.next_action_dismissal import NextActionDismissal
 from app.models.notification_event import NotificationEvent
@@ -323,6 +324,15 @@ def delete_account(db: Session, user: User, storage: StorageProvider) -> None:
         db.query(InterviewEvaluation).filter(
             InterviewEvaluation.interview_id.in_(db.query(Interview.id).filter(Interview.profile_id == pid))
         ).delete(synchronize_session=False)
+        # learning_progress.roadmap_task_id references roadmap_tasks, so it must go before
+        # the delete below. Its own profile_id is NOT NULL, so omitting it would not merely
+        # leave a student's reading history behind after they deleted their account -- it would
+        # make the student_profiles delete at the end fail outright. The resources it points at
+        # are shared reference data a maintainer curated and are deliberately not touched here:
+        # one student leaving does not withdraw a resource from everybody else.
+        db.query(LearningProgress).filter(LearningProgress.profile_id == pid).delete(
+            synchronize_session=False
+        )
         db.query(RoadmapTask).filter(
             RoadmapTask.roadmap_id.in_(db.query(Roadmap.id).filter(Roadmap.profile_id == pid))
         ).delete(synchronize_session=False)

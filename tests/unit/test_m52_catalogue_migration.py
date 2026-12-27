@@ -21,7 +21,12 @@ from app.core.config import settings
 from app.services import resource_verification
 from tests import db_safety
 
-_TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+#: Through the guard, never from the environment. This module creates and drops whole
+#: databases, so it is exactly the kind of caller tests/db_safety.py exists to validate --
+#: reading the variable directly would skip the opt-in, the naming convention and the check
+#: that the URL is not the application's own. The suite has a test asserting no module does
+#: that, and it was right to fail this one.
+_TEST_DATABASE_URL = db_safety.resolve_test_database_url()
 
 
 @pytest.fixture()
