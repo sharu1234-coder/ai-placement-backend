@@ -10,7 +10,7 @@ the roadmap task's own status.
 import datetime
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -18,6 +18,7 @@ from app.database.base import Base
 from app.models.learning_progress import (
     PROGRESS_COMPLETED,
     PROGRESS_IN_PROGRESS,
+    PROGRESS_NOT_STARTED,
     PROGRESS_PAUSED,
 )
 from app.models.learning_resource import VERIFICATION_INACTIVE, LearningResource
@@ -412,3 +413,100 @@ class TestResourcesForTask:
         _, matches, _ = progress_service.resources_for_task(db, profile.id, task.id)
 
         assert [m.resource.id for m in matches] == [resource.id]
+
+
+class TestConcurrentWrites:
+    """What the UPDATE statement has to contain for two writers to be safe.
+
+    `set_progress` assigns `state` and `completed_at` together, so a row is always consistent
+    while one session is the only writer. It stopped being consistent as soon as two were.
+    SQLAlchemy sends only the attributes it believes changed, and assigning `None` to a
+    `completed_at` that was already `None` when the row was loaded is not a change. The UPDATE
+    that went out therefore read `SET state=?, updated_at=?` and named no timestamp at all, so
+    whatever another request had committed in the meantime stayed where it was. Twenty
+    concurrent saves of one resource returned three `500`s, every one of them
+    `CHECK constraint failed: ck_learning_progress_completed_implies_timestamp`: a timestamp
+    left behind under a state that was no longer COMPLETED.
+
+    The constraint did its job -- no student's record was ever wrong -- but a double-tapped
+    status control or a retried request got a server error. These tests pin the statement rather
+    than try to stage a race, because the column being absent from the UPDATE is the whole
+    defect: once both columns are written on every save the pair can never come apart, whichever
+    writer lands last.
+    """
+
+    @staticmethod
+    def _updates_of(db) -> list:
+        """Every UPDATE this session sends to learning_progress, as SQL text."""
+        seen: list = []
+
+        @event.listens_for(db.get_bind(), "before_cursor_execute")
+        def record(conn, cursor, statement, parameters, context, executemany):
+            if "UPDATE learning_progress" in statement:
+                seen.append(statement)
+
+        return seen
+
+    def _assert_pair_written(self, updates: list) -> None:
+        assert updates, "expected an UPDATE"
+        for sql in updates:
+            assert "state" in sql and "completed_at" in sql, (
+                "state and completed_at must travel together in every UPDATE, or a concurrent "
+                f"writer's half of the pair survives the other half: {sql}"
+            )
+
+    def test_a_state_change_still_writes_the_unchanged_timestamp(self, db):
+        # Loaded while not complete, so `completed_at` is already None and assigning None to it
+        # looks like a no-op to the unit of work.
+        profile = _profile(db, user_id=1)
+        resource = _resource(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_IN_PROGRESS)
+
+        updates = self._updates_of(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_PAUSED)
+
+        self._assert_pair_written(updates)
+
+    def test_resetting_to_not_started_writes_both_columns(self, db):
+        # NOT_STARTED is the other state that clears the timestamp, and the one the API exposes
+        # for "I have not begun this after all".
+        profile = _profile(db, user_id=1)
+        resource = _resource(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_IN_PROGRESS)
+
+        updates = self._updates_of(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_NOT_STARTED)
+
+        self._assert_pair_written(updates)
+
+    def test_re_completing_still_writes_the_unchanged_state(self, db):
+        # The mirror image, and the one the first attempt at this fix missed: here the state is
+        # the half that has not changed, so flagging only the timestamp sent
+        # `SET completed_at=...` by itself and wrote a completion time over a state another
+        # request had already moved off COMPLETED.
+        profile = _profile(db, user_id=1)
+        resource = _resource(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_COMPLETED)
+
+        updates = self._updates_of(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_COMPLETED)
+
+        self._assert_pair_written(updates)
+
+    def test_a_timestamp_left_by_another_writer_is_cleared_not_inherited(self, db):
+        # The end state the statement above protects: the row that reaches the table satisfies
+        # the completion invariant even though this session never saw the other write.
+        profile = _profile(db, user_id=1)
+        resource = _resource(db)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_COMPLETED)
+        progress_service.set_progress(db, profile.id, resource.id, PROGRESS_PAUSED)
+
+        state, completed_at = db.execute(
+            text(
+                "SELECT state, completed_at FROM learning_progress"
+                " WHERE profile_id = :p AND resource_id = :r"
+            ),
+            {"p": profile.id, "r": resource.id},
+        ).one()
+        assert state == PROGRESS_PAUSED
+        assert completed_at is None

@@ -20,6 +20,7 @@ import datetime
 from typing import List, Optional, Sequence, Tuple
 
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.models.learning_progress import (
     PROGRESS_COMPLETED,
@@ -152,6 +153,15 @@ def set_progress(
     # it. A leftover completed_at on a row the student has moved back to IN_PROGRESS would
     # outlive the only thing that made it true.
     row.completed_at = _now() if state == PROGRESS_COMPLETED else None
+    # Both halves of the pair go into every UPDATE, even when one of them is the value already
+    # loaded. The unit of work omits an unchanged attribute, so a save could otherwise send one
+    # column without the other: `SET state=...` alone leaves behind a timestamp a concurrent
+    # request committed after this one read the row, and `SET completed_at=...` alone writes a
+    # completion time over a state someone else has since moved off COMPLETED. Either way the
+    # row breaks the check constraint and the student gets a 500 from a double-tapped control.
+    # Writing them together makes every save a consistent pair, whichever writer lands last.
+    flag_modified(row, "state")
+    flag_modified(row, "completed_at")
     row.updated_at = _now()
     db.commit()
     db.refresh(row)
