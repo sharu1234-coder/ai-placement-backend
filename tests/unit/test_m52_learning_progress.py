@@ -18,7 +18,6 @@ from app.database.base import Base
 from app.models.learning_progress import (
     PROGRESS_COMPLETED,
     PROGRESS_IN_PROGRESS,
-    PROGRESS_NOT_STARTED,
     PROGRESS_PAUSED,
 )
 from app.models.learning_resource import VERIFICATION_INACTIVE, LearningResource
