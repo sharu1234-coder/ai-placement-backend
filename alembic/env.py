@@ -46,6 +46,8 @@ from app.models.job_resume_analysis import JobResumeAnalysis  # noqa: F401
 from app.models.job_preparation_plan import JobPreparationPlan  # noqa: F401
 from app.models.job_saved_search import JobSavedSearch  # noqa: F401
 from app.models.job_search_profile import JobSearchProfile  # noqa: F401
+from app.models.learning_progress import LearningProgress  # noqa: F401
+from app.models.learning_resource import LearningResource  # noqa: F401
 from app.models.mission import Mission  # noqa: F401
 from app.models.next_action_dismissal import NextActionDismissal  # noqa: F401
 from app.models.notification_event import NotificationEvent  # noqa: F401

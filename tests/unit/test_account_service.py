@@ -960,3 +960,56 @@ class TestStorageAdaptersReportFailure:
         provider._client = Client()
         with pytest.raises(StorageError, match="Failed to delete"):
             provider.delete("unknown.pdf")
+
+
+def test_deleting_an_account_removes_learning_progress_but_not_the_shared_catalogue(db_session):
+    """M5.2's half of the deletion contract, as behaviour rather than as source inspection.
+
+    `test_every_profile_owned_model_is_covered_by_account_deletion` proves that
+    `delete_account` *mentions* the model -- which is what caught this missing in the first
+    place -- but mentioning it is not the same as deleting the right rows and leaving the
+    right ones alone. Two claims are worth separating here:
+
+    - A student's learning progress is theirs, and goes when their account goes. Its
+      `profile_id` is NOT NULL, so leaving it behind would not merely orphan a reading
+      history; the `student_profiles` delete would fail and the whole deletion would break.
+    - The resources are *not* theirs. They are shared reference data a maintainer curated and
+      independently verified, and one student closing their account must not withdraw a
+      resource from everybody else still learning from it.
+    """
+    from app.models.learning_progress import LearningProgress
+    from app.models.learning_resource import LearningResource
+
+    user, profile, _resume, _question, _role = _seed_full_account(db_session, "learner@example.com")
+
+    resource = LearningResource(
+        skill_name="SQL",
+        skill_name_folded="sql",
+        title="PostgreSQL Tutorial",
+        provider="PostgreSQL Global Development Group",
+        url="https://www.postgresql.org/docs/current/tutorial.html",
+        url_host="www.postgresql.org",
+        resource_type="official_tutorial",
+        difficulty="beginner",
+        language="en",
+        pricing="free",
+        verification_status="curated",
+        verification_source="official_domain_allowlist",
+        provenance="seeded",
+    )
+    db_session.add(resource)
+    db_session.commit()
+    db_session.refresh(resource)
+    resource_id = resource.id
+
+    db_session.add(
+        LearningProgress(profile_id=profile.id, resource_id=resource_id, state="IN_PROGRESS")
+    )
+    db_session.commit()
+    assert db_session.query(LearningProgress).count() == 1
+
+    delete_account(db_session, user, RecordingStorage())
+
+    assert db_session.query(LearningProgress).count() == 0
+    # Still there, and still exactly the row every other student is served.
+    assert db_session.get(LearningResource, resource_id) is not None

@@ -137,11 +137,15 @@ DECLARATIONS: dict[Capability, CapabilityDeclaration] = {
         category=DataCategory.LEARNING_RESOURCE,
         supported=False,
         basis=(
-            "No approved retrieval source exists. There is no web-search client, documentation "
-            "fetcher or curated-resource dataset anywhere in app/, and VA-5 may not add a "
-            "dependency or make unauthorised outbound calls. Returning a model's recollection "
-            "of a URL would be a fabricated citation, which is the specific failure this layer "
-            "is built to prevent."
+            "No approved retrieval source exists. There is no web-search client and no "
+            "documentation fetcher anywhere in app/, and VA-5 may not add a dependency or make "
+            "unauthorised outbound calls. Returning a model's recollection of a URL would be a "
+            "fabricated citation, which is the specific failure this layer is built to prevent. "
+            "M5.2 added a curated learning-resource catalogue, which is NOT a retrieval source "
+            "and does not make this capability supported: it is internal reference data served "
+            "by its own authenticated API (app/api/learning.py), scoped to skills a maintainer "
+            "curated, and it cannot answer a free-form question about the outside world. The "
+            "only code permitted to fetch those URLs is a maintainer-run script, never a request."
         ),
     ),
 }
