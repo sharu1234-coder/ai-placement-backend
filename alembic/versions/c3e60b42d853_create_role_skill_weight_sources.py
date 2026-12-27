@@ -67,10 +67,16 @@ def _fold(value: str) -> str:
 
 
 def _slugify(value: str) -> str:
+    """A key for skill_vocabulary.key, which is String(60).
+
+    Truncated to 56 so the de-duplication suffix below still fits. SQLite ignores a VARCHAR
+    length; PostgreSQL rejects the insert outright, so an untruncated key would turn a
+    skill name longer than 60 characters into a migration failure in production only.
+    """
     out = []
     for ch in value:
         out.append(ch.lower() if (ch.isalnum() or ch == "_") else "_")
-    return "_".join("".join(out).split("_")) or "skill"
+    return ("_".join("".join(out).split("_")) or "skill")[:56]
 
 
 def upgrade() -> None:

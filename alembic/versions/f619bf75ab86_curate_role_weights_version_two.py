@@ -339,4 +339,15 @@ def downgrade() -> None:
         {"version": _CURATED_VERSION},
     )
     conn.execute(sa.text("DELETE FROM skill_aliases WHERE source = 'role_catalog'"))
+    # Release any profile-skill annotation pointing at a curated entry before removing it.
+    # Nothing in M5.1 populates skills.canonical_skill_id, so this is normally a no-op -- but a
+    # rollback must not fail on a foreign key because something later started using the column.
+    # The column is nullable precisely so clearing it loses nothing: skills.name is the
+    # authoritative free text.
+    conn.execute(
+        sa.text(
+            "UPDATE skills SET canonical_skill_id = NULL WHERE canonical_skill_id IN "
+            "(SELECT id FROM skill_vocabulary WHERE provenance = 'curated')"
+        )
+    )
     conn.execute(sa.text("DELETE FROM skill_vocabulary WHERE provenance = 'curated'"))
