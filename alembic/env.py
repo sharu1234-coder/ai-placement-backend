@@ -81,8 +81,10 @@ from app.models.roadmap_task import RoadmapTask  # noqa: F401
 from app.models.saved_job import SavedJob  # noqa: F401
 from app.models.role import Role  # noqa: F401
 from app.models.role_skill_weight import RoleSkillWeight  # noqa: F401
+from app.models.role_skill_weight_source import RoleSkillWeightSource  # noqa: F401
 from app.models.skill import Skill  # noqa: F401
 from app.models.skill_gap import SkillGap  # noqa: F401
+from app.models.skill_vocabulary import SkillAlias, SkillVocabulary  # noqa: F401
 from app.models.subscription import Subscription  # noqa: F401
 from app.models.user import User  # noqa: F401
 from app.models.weakness_record import WeaknessRecord  # noqa: F401

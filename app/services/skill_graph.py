@@ -78,3 +78,39 @@ def get_role_skill_weights(
     if role_family_key is not None:
         weights.update(get_role_skill_weights_by_family_key(role_family_key))
     return weights
+
+
+def get_versioned_role_skill_weights(db: Session, role_id: int) -> Dict[str, float]:
+    """skill -> weight from role_skill_weight_sources, at the role's active weight version.
+
+    Added by M5.1; deliberately a NEW function rather than a change to
+    get_role_skill_weights_by_role_id, which every current reader still calls unchanged. No
+    live calculation moves when this milestone lands.
+
+    Falls back to the legacy role_skill_weights table when the active version has no rows.
+    That matters for two cases that are not errors: a database migrated before the version-1
+    backfill ran, and a role whose owner has set active_weight_version to a version that was
+    never curated. Reporting the weights that do exist is better than reporting none.
+
+    Keys are the version's own snapshotted `skill_name`, not a join through the vocabulary --
+    a version records what was asserted when it was asserted, so a later alias merge or
+    canonical rename must not retroactively change the keys an older version produces.
+    """
+    from app.models.role import Role
+    from app.models.role_skill_weight_source import RoleSkillWeightSource
+
+    version = db.query(Role.active_weight_version).filter(Role.id == role_id).scalar()
+    if version is None:
+        return {}
+
+    rows = (
+        db.query(RoleSkillWeightSource.skill_name, RoleSkillWeightSource.weight)
+        .filter(
+            RoleSkillWeightSource.role_id == role_id,
+            RoleSkillWeightSource.version == version,
+        )
+        .all()
+    )
+    if not rows:
+        return get_role_skill_weights_by_role_id(db, role_id)
+    return {skill_name: weight for skill_name, weight in rows}
