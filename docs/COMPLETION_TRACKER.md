@@ -60,8 +60,22 @@ These stop a release regardless of how much else is DONE.
 | M5.3-C Learning pathway intelligence | **NOT STARTED** | |
 | M5.3-D First-run onboarding | **PARTIAL** | UX done; performance half not started |
 | M5.3-E Career execution intelligence | **NOT STARTED** | |
-| M5.3-F Android learning/skill-gap UI | **NOT STARTED** | |
+| M5.3-F Role learning reachability | **LOCAL** | branch `feat/m5.3-f-role-learning-entry` |
 | M5.3-G Full verification | **NOT STARTED** | |
+
+### Local branches awaiting push authorisation (RB-4)
+
+| Repo | Branch | Contents |
+|---|---|---|
+| backend | `feat/m5.3-b1-weight-version-promotion` | promotion migration, coverage service, report script |
+| backend | `feat/m5.3-b4-technology-aliases` | 82 technology-name aliases (stacked on B1) |
+| backend | `feat/m5.3-b3-role-curation` | 25-role curation, HR alias fix, this tracker (stacked on B4) |
+| android | `feat/m5.3-d-onboarding-resume-step` | onboarding step indicator and constants |
+| android | `feat/m5.3-f-role-learning-entry` | Profile entry point into role learning |
+
+The three backend branches are **stacked, not parallel**. Alembic history is linear: two
+sibling branches each claiming the same `down_revision` produce two heads and collide on merge.
+Review them in order B1 → B4 → B3.
 
 ### B2 is explicitly not approved
 
@@ -132,7 +146,8 @@ behind `--confirm-outbound-requests` plus `--apply`.
 |---|---|---|
 | D-1 | Two role namespaces (`roles` table vs `ROLE_FAMILIES`) | Closed by `Role.family_key` |
 | D-7 | No API keys / paid services authorised | **Standing constraint, not a bug** |
-| — | `"hr analyst"` aliased to the recruiting family | **FIXED** (M5.3, local) |
+| — | `"hr analyst"` aliased to the recruiting family, so a student typing "HR Analyst" got the recruiting curriculum | **FIXED** (M5.3, local) |
+| — | **Role-level learning was unreachable.** The endpoint, scope, screen, route pattern, route builder, NavGraph registration and a passing route-contract test all existed — and nothing in the app ever called `learningRoleResourcesRoute`. "My Learning" advertised resources opened "from a skill, a role or a roadmap task". | **FIXED** (M5.3-F, local) |
 | — | `ROLE_FAMILIES` alias sets contradict curated weights: `sde` claims "web developer", `devops_engineer` claims "cloud engineer", yet those roles share almost no weighted skills. `resolve_role_family("Frontend Developer")` still returns `sde`. | **OPEN** — affects Career Path only, not weights |
 | — | Duplicate `GET /users/me` | OPEN |
 | — | Resume-extracted skills are not pre-selected during onboarding | OPEN |
@@ -164,11 +179,11 @@ the last command's status instead.
 
 | Suite | Command | Last result |
 |---|---|---|
-| Backend targeted regression (14 files) | `pytest tests/unit/...` | **333 passed, 0 failed** (exit 0) |
-| B3 curation | `pytest tests/unit/test_m53_role_curation_b3.py` | see git log for the run on the commit |
+| Backend role/skill/learning/career regression (41 files) | `pytest <role, skill, learning, career-path, career-strategy files>` | **943 passed, 0 failed** (exit 0, 4m33s) |
+| B3 curation | `pytest tests/unit/test_m53_role_curation_b3.py` | **23 passed** (exit 0) |
 | Backend lint | `ruff check app tests scripts` | **All checks passed** (exit 0) |
-| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1877 tests, 7 failures** (the known flakes) |
-| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1877 tests, 7 failures** (same) |
+| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1884 tests, 7 failures** (the known flakes) |
+| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1884 tests, 7 failures** (same) |
 | Android lint + assembly | `gradlew.bat lintDevDebug assembleDevDebug` | **BUILD SUCCESSFUL** (exit 0) |
 | Full backend suite | `pytest -q` | ~5,892 tests, **1h30m–2h20m locally** — use CI |
 
@@ -199,11 +214,18 @@ Not preferences. Violating any of these invalidates the work.
 
 ## Next recommended action
 
-1. **Push authorisation** for the four local branches — they have never been through CI, and
-   CI is the only place PostgreSQL and the Android flakes are tested honestly (clears RB-4).
-2. **M5.3-F**: surface the 38 newly-measurable roles in the Android learning dashboard and
-   skill-gap view. The backend data now exists and no screen reads it.
-3. **Authorise resource authoring** for Aptitude and the soft-skill cluster — the single
-   change that would move learning-ready closest to measurable.
-4. **M5.3-C/E** (pathways, career execution) on top of the now-populated weights.
+1. **Push authorisation** for the five local branches — none has been through CI, and CI is the
+   only place PostgreSQL and the Android flakes are tested honestly (clears RB-4).
+2. **Authorise resource authoring** for Aptitude and the soft-skill cluster (Communication,
+   Requirements analysis, Case studies, Data interpretation). This is the single change that
+   moves learning-ready closest to measurable, and it is blocked on a human supplying real
+   verified URLs — inventing them is forbidden, so no agent can clear it.
+3. **M5.3-C/E** (pathways, career execution) on top of the now-populated weights.
+4. **Vocabulary expansion** for one deliberately-uncurated group — mobile (5 roles) is the
+   best candidate, since Android/iOS/Flutter/React Native skills are assessable under the
+   existing `technical` and `coding` types, unlike the Core Engineering domain skills.
 5. Async AI work for the two slow endpoints, as its own batch.
+
+**An audit lesson worth keeping.** Role-level learning passed every test it had and was
+unreachable. Route-contract tests proved the builder matched the pattern; none proved anyone
+called the builder. When a feature is "done but invisible", check for a caller, not a test.
