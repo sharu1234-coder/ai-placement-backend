@@ -21,6 +21,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
+from app.models.assessment_blueprint import AssessmentBlueprint
+from app.models.career_path import CareerPath
+from app.models.career_path_project import CareerPathProject
+from app.models.career_path_skill_item import CareerPathSkillItem
 from app.models.learning_progress import (
     PROGRESS_COMPLETED,
     PROGRESS_IN_PROGRESS,
@@ -485,3 +489,187 @@ class TestNoNewScoreIsIntroduced:
         plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
         assert set(plan.counts) == set(learning_plan.PRIORITY_ORDER)
         assert all(isinstance(value, int) for value in plan.counts.values())
+
+
+# ------------------------------------------------- applying and proving, not only reading
+#
+# A plan that offers only reading material is half a plan. `CareerPathProject.skills_demonstrated`
+# and `CareerPathSkillItem.practice_blueprint_id` were always the link between a skill and a way
+# to apply or prove it; the plan simply had no reference to them. These tests pin that the plan
+# reads the student's *own* rows, matches them the way the rest of the app matches skills, and
+# invents nothing when there is nothing of theirs to show.
+
+
+def _career_path(db, profile_id=PROFILE_ID, primary=True) -> CareerPath:
+    path = CareerPath(
+        profile_id=profile_id,
+        role_family_key="sde",
+        display_role_name="Software Engineer",
+        is_primary=primary,
+        generated_via="catalog",
+        role_overview={"core_skills": [], "tools": []},
+    )
+    db.add(path)
+    db.commit()
+    db.refresh(path)
+    return path
+
+
+def _project(db, path_id, skills, *, title="Build a thing", status="not_started", order_index=0):
+    project = CareerPathProject(
+        career_path_id=path_id,
+        project_key=title.casefold().replace(" ", "_"),
+        title=title,
+        difficulty="intermediate",
+        skills_demonstrated=list(skills),
+        technologies=[],
+        interview_questions=[],
+        order_index=order_index,
+        status=status,
+    )
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+    return project
+
+
+def _practice_item(db, path_id, skill_key, blueprint_id, order_index=0):
+    item = CareerPathSkillItem(
+        career_path_id=path_id,
+        phase_key="foundations",
+        skill_key=skill_key,
+        title=f"Learn {skill_key}",
+        level="beginner",
+        order_index=order_index,
+        practice_blueprint_id=blueprint_id,
+        status="not_started",
+    )
+    db.add(item)
+    db.commit()
+    return item
+
+
+def _blueprint(db, profile_id=PROFILE_ID) -> AssessmentBlueprint:
+    blueprint = AssessmentBlueprint(profile_id=profile_id, source="career_path", sections=[])
+    db.add(blueprint)
+    db.commit()
+    db.refresh(blueprint)
+    return blueprint
+
+
+class TestProjectsAndAssessmentsAreWiredIn:
+    def test_a_project_demonstrating_a_requirement_is_attached_to_it(self, db):
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        path = _career_path(db)
+        project = _project(db, path.id, ["SQL"], title="Query a real schema")
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        requirement = plan.requirements[0]
+        assert [p.id for p in requirement.projects] == [project.id]
+        assert requirement.projects[0].title == "Query a real schema"
+
+    def test_a_project_for_a_different_skill_is_not_attached(self, db):
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        path = _career_path(db)
+        _project(db, path.id, ["Kotlin"], title="Ship an app")
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.requirements[0].projects == ()
+
+    def test_projects_match_on_a_folded_skill_name(self, db):
+        """A Career Path written by a model spells skills however it likes. The fold is the one
+        the alias table is built with, so this cannot drift from the rest of the app."""
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        path = _career_path(db)
+        _project(db, path.id, ["  sql  "])
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert len(plan.requirements[0].projects) == 1
+
+    def test_a_requirement_carries_the_practice_assessment_its_skill_item_has(self, db):
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        path = _career_path(db)
+        blueprint = _blueprint(db)
+        _practice_item(db, path.id, "SQL", blueprint.id)
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.requirements[0].practice_blueprint_id == blueprint.id
+
+    def test_a_student_with_no_career_path_gets_no_projects_and_no_assessment(self, db):
+        """The honest empty. These are the student's own rows; there is genuinely nothing to
+        show until they have generated a path, and a generic list would be a fabrication."""
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.requirements[0].projects == ()
+        assert plan.requirements[0].practice_blueprint_id is None
+
+    def test_another_students_career_path_is_never_read(self, db):
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        other_path = _career_path(db, profile_id=PROFILE_ID + 1)
+        _project(db, other_path.id, ["SQL"])
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.requirements[0].projects == ()
+
+    def test_only_the_primary_career_path_is_read(self, db):
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        secondary = _career_path(db, primary=False)
+        _project(db, secondary.id, ["SQL"])
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.requirements[0].projects == ()
+
+
+class TestProvingIsActionable:
+    def test_a_prove_action_carries_the_blueprint_when_one_exists(self, db, monkeypatch):
+        """Without it, "prove this next" is advice to go and find a way to. With it, it is a
+        button."""
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        path = _career_path(db)
+        blueprint = _blueprint(db)
+        _practice_item(db, path.id, "SQL", blueprint.id)
+        _force_evidence(monkeypatch, {"SQL": "supported"})
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.next_action.kind == learning_plan.NEXT_ACTION_PROVE
+        assert plan.next_action.blueprint_id == blueprint.id
+
+    def test_a_prove_action_with_no_blueprint_says_so_by_omission(self, db, monkeypatch):
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        _force_evidence(monkeypatch, {"SQL": "supported"})
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        assert plan.next_action.kind == learning_plan.NEXT_ACTION_PROVE
+        assert plan.next_action.blueprint_id is None
+
+    def test_a_completed_project_is_evidence_but_not_proof(self, db):
+        """The rule the evidence ladder exists to protect, restated for the new fields.
+
+        A completed Career Path project is real evidence and the engine already counts it --
+        `evidence_engine` reads exactly these rows, so the plan's `projects` list and the
+        requirement's `evidence_state` are two views of one fact rather than two systems that
+        could disagree. What it is not is *proof*: one self-asserted source reaches `supported`,
+        never `verified`, so the requirement stays in a gap band and the student is not told
+        they have demonstrated something they have only claimed.
+        """
+        role = _role(db, requirements=[("SQL", 0.9, "sql")])
+        path = _career_path(db)
+        _project(db, path.id, ["SQL"], status="completed")
+
+        plan = learning_plan.build_role_learning_plan(db, PROFILE_ID, role)
+
+        requirement = plan.requirements[0]
+        assert requirement.evidence_state == "supported"
+        assert requirement.evidence_state != "verified"
+        assert requirement.priority == learning_plan.PRIORITY_FOCUS_NOW
+        assert requirement.priority != learning_plan.PRIORITY_SATISFIED
