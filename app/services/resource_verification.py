@@ -84,6 +84,12 @@ HOST_ALLOWLIST: Dict[str, Tuple[str, str]] = {
     "www.cloudflare.com": (TIER_LEARNING_PLATFORM, "Cloudflare Learning Center"),
     "martinfowler.com": (TIER_LEARNING_PLATFORM, "Martin Fowler"),
     "www.nngroup.com": (TIER_LEARNING_PLATFORM, "Nielsen Norman Group"),
+    # M5.3-E. Added for the product-management skills M5.2 left with no resource at all:
+    # Atlassian publishes the canonical, free guides for product requirements documents and
+    # user stories, which is exactly the "linkable syllabus" M5.2 concluded did not exist for
+    # requirements analysis. Same bar as Cloudflare Learning Center and Nielsen Norman Group
+    # above: a vendor writing authoritatively about its own practice, free to read, stable URL.
+    "www.atlassian.com": (TIER_LEARNING_PLATFORM, "Atlassian"),
     # -- practice and exercise platforms
     "leetcode.com": (TIER_PRACTICE_PLATFORM, "LeetCode"),
     "www.hackerrank.com": (TIER_PRACTICE_PLATFORM, "HackerRank"),
