@@ -24,15 +24,18 @@ from app.schemas.learning import (
     LearningActivityRead,
     LearningProgressRead,
     LearningResourceRead,
+    NextActionRead,
+    PlanRequirementRead,
     RecordAccessRequest,
     ResourceRecommendationRead,
+    RoleLearningPlanRead,
     RoleResourcesRead,
     SkillResourcesRead,
     TaskResourcesRead,
     UpdateProgressRequest,
 )
+from app.services import learning_plan, learning_resources, resource_verification, skill_vocabulary
 from app.services import learning_progress_service as progress_service
-from app.services import learning_resources, resource_verification, skill_vocabulary
 from app.services.profile_service import get_or_create_profile
 
 logger = logging.getLogger(__name__)
@@ -135,6 +138,67 @@ def resources_for_role(
         unresourced_skills=unresourced,
         insufficient_data=not matches,
         recommendations=[_recommendation_read(m, progress.get(m.resource.id)) for m in matches],
+    )
+
+
+@router.get("/roles/{role_id}/plan", response_model=RoleLearningPlanRead)
+def learning_plan_for_role(
+    role_id: int,
+    per_skill: int = Query(default=2, ge=1, le=5),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RoleLearningPlanRead:
+    """This student's learning plan for a role: requirements, evidence, resources, next step.
+
+    Composes engines that already exist (see `app/services/learning_plan.py`) and introduces no
+    new score. Follows the same role identity redirect every other reader does, so a deprecated
+    duplicate resolves to the surviving role, and 404s an unknown role id.
+
+    The plan is always built for the *authenticated* profile: the route accepts no profile id,
+    so there is no cross-profile surface here to defend. A role nobody has curated yet comes
+    back with `insufficient_data` and a reason rather than an invented set of requirements.
+    """
+    from app.services import role_identity
+
+    role = role_identity.canonical_role_by_id(db, role_id)
+    if role is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found")
+
+    profile = get_or_create_profile(db, current_user)
+    plan = learning_plan.build_role_learning_plan(db, profile.id, role, per_skill=per_skill)
+
+    return RoleLearningPlanRead(
+        role_id=plan.role_id,
+        role_name=plan.role_name,
+        requirements=[
+            PlanRequirementRead(
+                skill_name=requirement.skill_name,
+                weight=requirement.weight,
+                assessment_type=requirement.assessment_type,
+                evidence_state=requirement.evidence_state,
+                confidence_band=requirement.confidence_band,
+                priority=requirement.priority,
+                objective=requirement.objective,
+                reasons=list(requirement.reasons),
+                has_resources=requirement.has_resources,
+                resources=[
+                    _recommendation_read(match, plan.progress_by_resource_id.get(match.resource.id))
+                    for match in requirement.resources
+                ],
+            )
+            for requirement in plan.requirements
+        ],
+        unresourced_skills=list(plan.unresourced_skills),
+        insufficient_data=plan.insufficient_data,
+        insufficient_data_reason=plan.insufficient_data_reason,
+        counts=plan.counts,
+        next_action=NextActionRead(
+            kind=plan.next_action.kind,
+            skill_name=plan.next_action.skill_name,
+            resource_id=plan.next_action.resource_id,
+            resource_title=plan.next_action.resource_title,
+            reason=plan.next_action.reason,
+        ),
     )
 
 

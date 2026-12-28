@@ -84,6 +84,17 @@ class ResourceMatch:
     reasons: Tuple[str, ...]
     #: The M5.1 weight for this skill on the role the caller named, when there was one.
     role_weight: Optional[float] = None
+    #: The role requirement this resource was selected *for*, as that requirement spells it.
+    #:
+    #: Not the same string as `resource.skill_name`, and that is the whole point. A resource is
+    #: matched either by folded name or by canonical skill id (see `_query_for_skills`), so the
+    #: alias table legitimately returns a row curated as "PostgreSQL" for a requirement the role
+    #: spells "Databases". A caller grouping matches back onto requirements must group on this
+    #: field; grouping on `resource.skill_name` silently loses every alias-matched row and
+    #: reports the requirement as unresourced while `unresourced_skills` correctly omits it.
+    #:
+    #: None on the skill-only and roadmap-task paths, which have no role requirement to name.
+    requirement_skill: Optional[str] = None
 
 
 def _liveness_rank(resource: LearningResource) -> int:
@@ -268,6 +279,52 @@ def resources_for_skill(
     ]
 
 
+def role_requirements(db: Session, role) -> List[Tuple[str, float, str]]:
+    """A role's curated requirements as `(skill_name, weight, assessment_type)`, heaviest first.
+
+    Extracted so that every reader of a role's requirements -- the resource list, and M5.3's
+    learning plan -- resolves them through one rule instead of each growing its own copy. Two
+    copies of this query is how the version fallback below silently stops matching: one caller
+    gets the legacy table and the other gets nothing, for the same role, on the same request.
+
+    `role` is an already-resolved Role, not an id. Resolution through the identity redirect is
+    the caller's job, because a caller that has to 404 on an unknown role needs to distinguish
+    "no such role" from "a real role with no curated requirements", and an id-taking helper
+    returning `[]` would flatten those two into the same answer.
+
+    Falls back to the legacy `role_skill_weights` table when the active version holds no rows,
+    matching skill_graph.get_versioned_role_skill_weights rather than inventing a second rule.
+    """
+    from app.models.role_skill_weight_source import RoleSkillWeightSource
+
+    rows = (
+        db.query(
+            RoleSkillWeightSource.skill_name,
+            RoleSkillWeightSource.weight,
+            RoleSkillWeightSource.assessment_type,
+        )
+        .filter(
+            RoleSkillWeightSource.role_id == role.id,
+            RoleSkillWeightSource.version == role.active_weight_version,
+        )
+        .all()
+    )
+    if not rows:
+        from app.models.role_skill_weight import RoleSkillWeight
+
+        rows = (
+            db.query(RoleSkillWeight.skill, RoleSkillWeight.weight, RoleSkillWeight.assessment_type)
+            .filter(RoleSkillWeight.role_id == role.id)
+            .all()
+        )
+
+    # Heaviest requirement first, then alphabetical so equal weights have a stable order.
+    return sorted(
+        ((str(name), float(weight), str(assessment_type)) for name, weight, assessment_type in rows),
+        key=lambda row: (-row[1], row[0].casefold()),
+    )
+
+
 def resources_for_role(
     db: Session,
     role_id: int,
@@ -281,43 +338,17 @@ def resources_for_role(
     role whose requirements include skills nothing has been curated for must say so, rather
     than quietly returning a shorter list that looks complete.
     """
-    from app.models.role_skill_weight_source import RoleSkillWeightSource
     from app.services import role_identity
 
     role = role_identity.canonical_role_by_id(db, role_id)
     if role is None:
         return [], []
 
-    version = role.active_weight_version
-    requirement_rows = (
-        db.query(
-            RoleSkillWeightSource.skill_name,
-            RoleSkillWeightSource.weight,
-            RoleSkillWeightSource.assessment_type,
-        )
-        .filter(
-            RoleSkillWeightSource.role_id == role.id,
-            RoleSkillWeightSource.version == version,
-        )
-        .all()
-    )
-    if not requirement_rows:
-        # Fall back to the legacy table for a database that predates M5.1's backfill, matching
-        # skill_graph.get_versioned_role_skill_weights rather than inventing a second rule.
-        from app.models.role_skill_weight import RoleSkillWeight
-
-        requirement_rows = (
-            db.query(RoleSkillWeight.skill, RoleSkillWeight.weight, RoleSkillWeight.assessment_type)
-            .filter(RoleSkillWeight.role_id == role.id)
-            .all()
-        )
-
-    if not requirement_rows:
+    ordered = role_requirements(db, role)
+    if not ordered:
         return [], []
 
     gaps = {skill_vocabulary.fold_skill_name(name) for name in (gap_skills or ())}
-    # Heaviest requirement first, then alphabetical so equal weights have a stable order.
-    ordered = sorted(requirement_rows, key=lambda row: (-float(row[1]), row[0].casefold()))
     skill_names = [row[0] for row in ordered]
     available = _query_for_skills(db, skill_names)
 
@@ -359,6 +390,7 @@ def resources_for_role(
                         is_gap=is_gap,
                     ),
                     role_weight=float(weight),
+                    requirement_skill=skill_name,
                 )
             )
             taken += 1
