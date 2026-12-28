@@ -279,6 +279,57 @@ class WaiterWatch:
             return len(self._seen)
 
 
+class ClaimReadGate:
+    """Holds one request's first read of the business claim until the test releases it.
+
+    ## Why this exists
+
+    D-15 is a race whose window is microseconds wide: a duplicate that is *already in flight*
+    and whose first read of the claim lands just after the owner settled. CI hit it in 2 of 4
+    SQLite runs and never on PostgreSQL, which is exactly the profile of a test that reaches the
+    branch by luck -- the same code went green three times before it failed. What decides the
+    outcome is not when a request starts but where its first claim read falls relative to the
+    owner's settle, so that is what this gate controls. Same reasoning as [WaiterWatch], one step
+    earlier in the function.
+
+    ## What is intercepted, and why this is not a mock of the contract
+
+    `_find_by_key` is the engine's only read of the claim row. Holding one thread on its way in
+    leaves everything else real: the request has already entered `run_business_once` and recorded
+    whatever it knows about its own start, it is holding a request claim minted before the
+    owner's settle, and when released the real query runs against the real row the owner
+    committed. Nothing about the decision under test is simulated -- only its scheduling is made
+    repeatable, which is the whole difference between a regression test and a coin toss.
+
+    The first thread to read is the owner, by construction: the duplicate is not submitted until
+    the owner is inside `perform`, which it cannot reach without having read and claimed first.
+    """
+
+    def __init__(self, monkeypatch):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._owner = None
+        self._seen = set()
+        self._lock = threading.Lock()
+        real_find = idempotency._find_by_key
+
+        def gated_find(db, profile_id, idempotency_key):
+            thread = threading.get_ident()
+            with self._lock:
+                if self._owner is None:
+                    self._owner = thread
+                    hold = False
+                else:
+                    hold = thread != self._owner and thread not in self._seen
+                self._seen.add(thread)
+            if hold:
+                self.entered.set()
+                assert self.release.wait(timeout=60), "the claim-read gate was never released"
+            return real_find(db, profile_id, idempotency_key)
+
+        monkeypatch.setattr(idempotency, "_find_by_key", gated_find)
+
+
 def claims(db, profile_id):
     return (
         db.query(OperationClaim)
@@ -734,6 +785,55 @@ class TestRegenerate:
             assert second.result(timeout=60) == "result #2"
 
         assert resource.generations == 2, "a request that never overlapped must generate again"
+
+    def test_a_duplicate_already_in_flight_when_the_owner_settles_does_not_regenerate(
+        self, sessions, monkeypatch
+    ):
+        """D-15. The gap between "did I wait?" and "was I in flight?".
+
+        A duplicate that never *saw* the claim in flight, because its first read landed after the
+        owner settled, is still a duplicate: it was inside the engine the whole time the
+        generation ran. `waited` cannot see that -- it records only what this request observed --
+        so under REGENERATE such a request used to fall through to the final branch, take the
+        settled claim over, and buy a second 163-second generation.
+
+        That this is the real cost and not a bookkeeping detail is why the generation count is
+        asserted rather than the response alone: both requests can be handed a correct-looking
+        path while the model has run twice.
+        """
+        gate = ClaimReadGate(monkeypatch)
+        setup = sessions()
+        profile = make_profile(setup)
+        resource = Repeatable()
+        resource.gate = threading.Event()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            owner = pool.submit(regenerate, sessions(), profile.id, resource)
+            await_generation(resource)
+
+            duplicate = pool.submit(regenerate, sessions(), profile.id, resource)
+            assert gate.entered.wait(timeout=60), (
+                "the duplicate never reached its first claim read, so this test is not "
+                "exercising the late-arrival branch at all"
+            )
+
+            # Only now may the owner settle. The duplicate is provably inside the engine.
+            resource.gate.set()
+            assert owner.result(timeout=60) == "result #1"
+            setup.rollback()
+            assert [c.status for c in claims(setup, profile.id)] == ["succeeded"]
+
+            # And only now does the duplicate's first read land -- on a settled claim.
+            gate.release.set()
+            assert duplicate.result(timeout=60) == "result #1", (
+                "the duplicate was answered from a second generation rather than the owner's"
+            )
+
+        assert resource.generations == 1, (
+            "a duplicate that was already in flight when the owner settled generated again "
+            "(%d generations): it never saw the claim in flight, so `waited` was False, and "
+            "REGENERATE let it take the settled claim over" % resource.generations
+        )
 
     def test_a_failed_generation_is_still_retryable(self, db):
         profile = make_profile(db)
