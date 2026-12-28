@@ -797,8 +797,11 @@ class TestPlacementPath:
 
         resp = client.post("/placement-path/generate", headers=auth_headers)
 
-        assert resp.status_code == 201, "one rejected sentence must not cost the whole path"
-        body = resp.json()
+        assert resp.status_code == 202, "one rejected sentence must not cost the whole path"
+        # The guarded text is in the path, and the path is read from /current now that the
+        # generation is deferred. Asserting on the 202 body would assert on a status line.
+        body = client.get("/placement-path/current", headers=auth_headers).json()
+        assert body is not None, "the generation reported 202 but left no path behind"
         _assert_clean(body, "placement path")
         topics = [t for s in body["stages"] for t in s["topics"]]
         assert all(t["why_it_matters"] for t in topics), "every topic still has a sentence"
@@ -822,7 +825,8 @@ class TestPlacementPath:
             }
         )
 
-        body = client.post("/placement-path/generate", headers=auth_headers).json()
+        assert client.post("/placement-path/generate", headers=auth_headers).status_code == 202
+        body = client.get("/placement-path/current", headers=auth_headers).json()
 
         texts = [t["why_it_matters"] for s in body["stages"] for t in s["topics"]]
         assert BENIGN in texts

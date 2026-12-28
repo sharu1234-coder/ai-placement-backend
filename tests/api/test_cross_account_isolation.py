@@ -349,9 +349,11 @@ def test_intruder_cannot_mutate_another_accounts_path_topic(
 ):
     """test_topic_isolated_per_user covers /start. /practice and the PATCH are the ones that
     change the owner's recorded progress."""
-    body = client.post("/placement-path/generate", headers=owner)
-    assert body.status_code in (200, 201), body.text
-    topics = [t for stage in body.json()["stages"] for t in stage["topics"]]
+    started = client.post("/placement-path/generate", headers=owner)
+    assert started.status_code == 202, started.text
+    body = client.get("/placement-path/current", headers=owner).json()
+    assert body is not None, "the generation reported 202 but left no path behind"
+    topics = [t for stage in body["stages"] for t in stage["topics"]]
     topic_id = topics[0]["id"]
 
     _assert_denied(

@@ -104,6 +104,23 @@ def resume_with_skills(client, auth_headers):
     _insert_resume(client, "path@example.com", ["SQL", "Python", "Cooking", "Leadership"])
 
 
+def _generate(client, headers, **kwargs):
+    """Start a generation and return the path it produced.
+
+    The POST answers 202 carrying only the generation's state -- the path itself is read from
+    /current. Starlette's TestClient runs background tasks before the request returns, so by the
+    time this reads it the generation has already finished; a polling loop here would pretend to
+    wait for something that has already happened.
+    """
+    resp = client.post("/placement-path/generate", headers=headers, **kwargs)
+    assert resp.status_code == 202, resp.text
+    current = client.get("/placement-path/current", headers=headers)
+    assert current.status_code == 200
+    body = current.json()
+    assert body is not None, "the generation reported 202 but left no path behind"
+    return body
+
+
 def test_generate_requires_completed_resume(client, auth_headers, use_fake_ai):
     resp = client.post("/placement-path/generate", headers=auth_headers)
     assert resp.status_code == 422
@@ -117,8 +134,13 @@ def test_generate_requires_placement_relevant_skills(client, auth_headers, use_f
 
 def test_generate_returns_structured_path(client, auth_headers, resume_with_skills, use_fake_ai):
     resp = client.post("/placement-path/generate", headers=auth_headers)
-    assert resp.status_code == 201
-    body = resp.json()
+    assert resp.status_code == 202
+    # The handoff says only that the generation started, and says it without inventing a
+    # percentage or a path id it does not have yet.
+    assert resp.json() == {"state": "processing", "detail": resp.json()["detail"], "path_id": None}
+    assert resp.json()["detail"]
+
+    body = client.get("/placement-path/current", headers=auth_headers).json()
     assert body["status"] == "active"
     assert body["total_topics"] > 0
     assert body["completed_topics"] == 0
@@ -130,24 +152,20 @@ def test_generate_returns_structured_path(client, auth_headers, resume_with_skil
 
 
 def test_generate_excludes_irrelevant_resume_skills(client, auth_headers, resume_with_skills, use_fake_ai):
-    resp = client.post("/placement-path/generate", headers=auth_headers)
-    body = resp.json()
+    body = _generate(client, auth_headers)
     all_titles = [t["title"] for s in body["stages"] for t in s["topics"]]
     assert not any("Cooking" in t or "Leadership" in t for t in all_titles)
 
 
 def test_generate_only_includes_matched_domain_tracks(client, auth_headers, resume_with_skills, use_fake_ai):
-    resp = client.post("/placement-path/generate", headers=auth_headers)
-    body = resp.json()
+    body = _generate(client, auth_headers)
     all_track_keys = {t["track_key"] for s in body["stages"] for t in s["topics"]}
     assert "sql" in all_track_keys
     assert "ml_data_science" not in all_track_keys  # never evidenced on this resume
 
 
 def test_generate_ai_failure_still_succeeds_with_fallback_text(client, auth_headers, resume_with_skills, use_failing_ai):
-    resp = client.post("/placement-path/generate", headers=auth_headers)
-    assert resp.status_code == 201
-    body = resp.json()
+    body = _generate(client, auth_headers)
     all_topics = [t for s in body["stages"] for t in s["topics"]]
     assert all(t["why_it_matters"] for t in all_topics)
 
@@ -170,20 +188,20 @@ def _first_topic(body, track_key):
 
 
 def test_first_topic_in_track_is_never_locked(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "sql")
     assert topic["status"] != "locked"
 
 
 def test_second_topic_in_track_is_locked(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     sql_topics = [t for s in body["stages"] for t in s["topics"] if t["track_key"] == "sql"]
     filtering_topic = next(t for t in sql_topics if t["title"] == "SQL Filtering")
     assert filtering_topic["status"] == "locked"
 
 
 def test_start_topic_transitions_to_in_progress(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "sql")
     resp = client.post(f"/placement-path/topics/{topic['id']}/start", headers=auth_headers)
     assert resp.status_code == 200
@@ -191,7 +209,7 @@ def test_start_topic_transitions_to_in_progress(client, auth_headers, resume_wit
 
 
 def test_start_locked_topic_returns_409(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     sql_topics = [t for s in body["stages"] for t in s["topics"] if t["track_key"] == "sql"]
     locked_topic = next(t for t in sql_topics if t["status"] == "locked")
     resp = client.post(f"/placement-path/topics/{locked_topic['id']}/start", headers=auth_headers)
@@ -199,7 +217,7 @@ def test_start_locked_topic_returns_409(client, auth_headers, resume_with_skills
 
 
 def test_practice_returns_blueprint_id_and_is_idempotent(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "sql")
     first = client.post(f"/placement-path/topics/{topic['id']}/practice", headers=auth_headers)
     assert first.status_code == 200
@@ -208,7 +226,7 @@ def test_practice_returns_blueprint_id_and_is_idempotent(client, auth_headers, r
 
 
 def test_practice_uses_topics_own_granular_skill_tag(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "sql")
     assert topic["title"] == "SQL Basics"
     assert topic["skill_tag"] == "SQL Basics"  # not just the broad "SQL"
@@ -222,14 +240,14 @@ def test_practice_uses_topics_own_granular_skill_tag(client, auth_headers, resum
 
 
 def test_manual_complete_rejected_when_topic_has_practice_path(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "sql")
     resp = client.patch(f"/placement-path/topics/{topic['id']}", json={"status": "completed"}, headers=auth_headers)
     assert resp.status_code == 422
 
 
 def test_manual_complete_accepted_for_checkpoint_stage_topic(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "interview_prep")
     resp = client.patch(f"/placement-path/topics/{topic['id']}", json={"status": "completed"}, headers=auth_headers)
     assert resp.status_code == 200
@@ -238,7 +256,7 @@ def test_manual_complete_accepted_for_checkpoint_stage_topic(client, auth_header
 
 
 def test_topic_completes_via_passing_assessment(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "sql")
     practice = client.post(f"/placement-path/topics/{topic['id']}/practice", headers=auth_headers).json()
     blueprint_id = practice["blueprint_id"]
@@ -267,11 +285,11 @@ def test_topic_completes_via_passing_assessment(client, auth_headers, resume_wit
 
 
 def test_regenerate_preserves_completed_progress(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic = _first_topic(body, "interview_prep")
     client.patch(f"/placement-path/topics/{topic['id']}", json={"status": "completed"}, headers=auth_headers)
 
-    regenerated = client.post("/placement-path/generate", headers=auth_headers).json()
+    regenerated = _generate(client, auth_headers)
     assert regenerated["id"] != body["id"]
     new_topic = _first_topic(regenerated, "interview_prep")
     assert new_topic["topic_key"] == topic["topic_key"]
@@ -291,11 +309,11 @@ def test_history_does_not_retroactively_reconcile_superseded_paths(
     # blueprint carried forward to the new active path must not retroactively flip the old,
     # superseded topic's status too (only get_current_placement_path/the active path reconciles
     # live).
-    first = client.post("/placement-path/generate", headers=auth_headers).json()
+    first = _generate(client, auth_headers)
     old_topic = _first_topic(first, "sql")
     client.post(f"/placement-path/topics/{old_topic['id']}/practice", headers=auth_headers)
 
-    second = client.post("/placement-path/generate", headers=auth_headers).json()
+    second = _generate(client, auth_headers)
     new_topic = _first_topic(second, "sql")
     practice = client.post(f"/placement-path/topics/{new_topic['id']}/practice", headers=auth_headers).json()
     blueprint_id = practice["blueprint_id"]
@@ -324,8 +342,8 @@ def test_history_does_not_retroactively_reconcile_superseded_paths(
 def test_history_includes_superseded_and_active_most_recent_first(
     client, auth_headers, resume_with_skills, use_fake_ai
 ):
-    first = client.post("/placement-path/generate", headers=auth_headers).json()
-    second = client.post("/placement-path/generate", headers=auth_headers).json()
+    first = _generate(client, auth_headers)
+    second = _generate(client, auth_headers)
 
     resp = client.get("/placement-path/history", headers=auth_headers)
     assert resp.status_code == 200
@@ -341,7 +359,7 @@ def test_history_requires_auth(client):
 
 
 def test_topic_isolated_per_user(client, auth_headers, resume_with_skills, use_fake_ai):
-    body = client.post("/placement-path/generate", headers=auth_headers).json()
+    body = _generate(client, auth_headers)
     topic_id = _first_topic(body, "sql")["id"]
 
     client.post("/auth/signup", json={"email": "other-path@example.com", "password": "supersecret123"})

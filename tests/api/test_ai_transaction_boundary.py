@@ -445,7 +445,11 @@ def test_placement_path_generation_makes_no_ai_call_inside_a_transaction(
 
     resp = client.post("/placement-path/generate", headers=auth_headers)
 
-    assert resp.status_code == 201, resp.text
+    # 202: the generation is deferred. The probe still sees it, because Starlette runs
+    # background tasks before the request returns -- which is exactly why this assertion
+    # keeps working, and exactly why it is worth keeping: the deferred generation runs on a
+    # session of its own, so "no AI call inside a transaction" has to be re-proved for it.
+    assert resp.status_code == 202, resp.text
     assert_no_transaction_during_ai(probe, "POST /placement-path/generate")
 
 
