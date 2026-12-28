@@ -98,7 +98,7 @@ def test_resume_upload_rate_limited(client, auth_headers):
             files={"file": ("resume.pdf", make_pdf_with_text("some resume text"), "application/pdf")},
             headers=auth_headers,
         )
-        assert resp.status_code == 201
+        assert resp.status_code == 202
 
     blocked = client.post(
         "/resumes",
