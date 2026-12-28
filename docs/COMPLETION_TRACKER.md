@@ -307,7 +307,8 @@ never ran.
 | `tests/api/test_placement_path.py` | 23 passed |
 | `tests/api/test_placement_path_concurrency.py` + `test_business_claim.py` | 40 passed — including the ten-way race, one model call, one active path |
 | `tests/api/test_ai_output_leak_parity.py` | 32 passed |
-| Android `testDevDebugUnitTest` / `testProdDebugUnitTest` | 1910 tests, 7 failed — the 7 known Windows-only flakes, unchanged |
+| Android `testDevDebugUnitTest` / `testProdDebugUnitTest` | 1916 tests, 7 failed — the 7 known Windows-only flakes, unchanged |
+| Android, the six classes this touched | 60 passed, 0 failed — run on their own first, after the loop above, to get the answer in 50s rather than 7m |
 
 ### What is NOT covered
 
@@ -337,6 +338,7 @@ never ran.
 | — | Roadmap / Placement Path naming collision | OPEN |
 | — | Raw `Sign up failed (429)` copy | OPEN |
 | — | Dev `app.db` stranded at revision `63db6bbd0fc1` (pre-M5.1) | OPEN — dev convenience only |
+| — | **The roadmap screen looped without end when a generation was reported finished with no path to show.** `load()` asked `resumeOrOfferGeneration()` whenever there was no current path; that asked `load()` back whenever the status said `completed`. Each turn launched a coroutine instead of recursing, so no `StackOverflowError` ended it and nothing in it ever waited — a hot phone and a flat battery behind a screen that looks like it is loading. | **FIXED** (M5.3, local) — introduced and found in this cycle |
 | — | 7 Windows-only Android DataStore test flakes (`PendingOperationStoreTest` ×3, `CareerPathGenerationLifecycleTest` ×4). Green on Linux CI. | **WON'T FIX** — environment, not product |
 
 ---
@@ -375,10 +377,11 @@ the last command's status instead.
 | M5.3-E career execution | `pytest tests/unit/test_next_best_action_service.py tests/unit/test_m53_learning_plan.py` | **81 passed** (exit 0) — 36 + 45 |
 | PM resources + catalogue migration | `pytest tests/unit/test_m53_pm_resources_migration.py tests/unit/test_m52_catalogue_migration.py` | **38 passed** (exit 0) — 13 new, and M5.2's own decision test still green |
 | Resource verification sweep | `pytest tests/unit -k "verification or allowlist or catalogue or resource"` | **155 passed** (exit 0) |
+| Both workstreams, broad regression (29 suites) | `pytest <async, placement path, claim, learning, career, resource, migration suites>` | **761 passed, 0 failed** (exit 0, 7m09s) |
 | Backend lint | `ruff check app tests scripts` | **All checks passed** (exit 0) |
-| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1910 tests, 7 failures** (the known flakes) |
-| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1910 tests, 7 failures** (same) |
-| Android lint + assembly | `gradlew.bat lintDevDebug assembleDevDebug assembleDevDebugAndroidTest` | **BUILD SUCCESSFUL** (exit 0) |
+| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1916 tests, 7 failures** (the known flakes) |
+| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1916 tests, 7 failures** (same) |
+| Android lint + assembly | `gradlew.bat lintDevDebug assembleDevDebug assembleDevDebugAndroidTest` | **all ran** — `GRADLE EXIT: 1` from the two test tasks' known flakes, read from the log; `compileDevDebugAndroidTestKotlin` executed |
 | Full backend suite | `pytest -q` | ~5,892 tests, **1h30m–2h20m locally** — use CI |
 
 Android test counts come from the JUnit XML, not the Gradle exit code: `testProdDebugUnitTest`
@@ -386,8 +389,8 @@ exits 1 on the known flakes, which would otherwise mask a real failure.
 
 The 7 failures are `PendingOperationStoreTest` (3) and `CareerPathGenerationLifecycleTest` (4) —
 Windows-only, real on-disk DataStore, green on Linux CI. **Unchanged in count and identity**
-across every cycle so far; 1884 → 1897 → 1910 is exactly the tests added each time, which is
-how the baseline is held honest rather than asserted.
+across every cycle so far; 1884 → 1897 → 1910 → 1916 is exactly the tests added each time,
+which is how the baseline is held honest rather than asserted.
 
 A count that moves by more than the tests added is a regression, not a flake. Check the identity
 list, not just the total.
@@ -450,3 +453,16 @@ places — it proposed a `PlacementPath` status column that a partial unique ind
 and a client-side pending-operation store that neither endpoint needs. Both are recorded above
 rather than quietly replaced. A plan written from a grep is a hypothesis; the code is the
 authority, and a tracker that edits away its own mistakes stops being evidence of anything.
+
+**A fourth lesson, and the expensive one. A hung test reports nothing.** The loop above ran
+for three and a half hours at full CPU inside `testDevDebugUnitTest` — coroutine
+#1,621,152,611 — and produced no `FAILED` line, no JUnit XML and no exit code, because a
+test that never finishes is not a test that fails. The suite looked like it was still
+working. It was found by noticing a build that had not written a line in 3h39m and taking a
+thread dump of the JVM, which named the two methods calling each other in four frames.
+
+Two things follow. A build that has gone quiet is a symptom, not patience required: check
+the newest file under `app/build` and the worker's CPU time before waiting any longer. And
+a fake that can be called without limit will let this happen again, so
+`FakePlacementPathRepository` now refuses its 50th read — the cheapest possible conversion
+of a silent multi-hour hang into an assertion failure in milliseconds.
