@@ -128,6 +128,20 @@ class RecordAccessRequest(BaseModel):
     roadmap_task_id: Optional[int] = None
 
 
+class PlanProjectRead(BaseModel):
+    """A project from the student's own Career Path that demonstrates this skill.
+
+    Theirs, not a generic suggestion: these rows come from `career_path_projects`, generated
+    for their target role. A student with no Career Path yet gets an empty list rather than a
+    placeholder, because there is genuinely nothing of theirs to show.
+    """
+
+    id: int
+    title: str
+    difficulty: str
+    status: str  # not_started | in_progress | completed
+
+
 class PlanRequirementRead(BaseModel):
     """One role requirement inside a learning plan, with this student's position on it.
 
@@ -147,6 +161,12 @@ class PlanRequirementRead(BaseModel):
     #: False means nothing verified has been curated for this skill yet. Reported, not hidden.
     has_resources: bool
     resources: List[ResourceRecommendationRead]
+    #: The student's own projects demonstrating this skill, and the practice assessment
+    #: their Career Path already attached to it. Reading material teaches a skill; these two
+    #: are how it gets applied and proved, which is why a plan that offered only resources
+    #: was half a plan. Empty and None respectively when the student has no Career Path.
+    projects: List[PlanProjectRead] = []
+    practice_blueprint_id: Optional[int] = None
 
 
 class NextActionRead(BaseModel):
@@ -157,6 +177,9 @@ class NextActionRead(BaseModel):
     resource_id: Optional[int] = None
     resource_title: Optional[str] = None
     reason: str
+    #: Set only on a `prove` action whose skill already has a practice assessment, so the
+    #: client can offer the round rather than only naming it. Never minted for the occasion.
+    blueprint_id: Optional[int] = None
 
 
 class RoleLearningPlanRead(BaseModel):

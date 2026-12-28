@@ -25,6 +25,7 @@ from app.schemas.learning import (
     LearningProgressRead,
     LearningResourceRead,
     NextActionRead,
+    PlanProjectRead,
     PlanRequirementRead,
     RecordAccessRequest,
     ResourceRecommendationRead,
@@ -185,6 +186,16 @@ def learning_plan_for_role(
                     _recommendation_read(match, plan.progress_by_resource_id.get(match.resource.id))
                     for match in requirement.resources
                 ],
+                projects=[
+                    PlanProjectRead(
+                        id=project.id,
+                        title=project.title,
+                        difficulty=project.difficulty,
+                        status=project.status,
+                    )
+                    for project in requirement.projects
+                ],
+                practice_blueprint_id=requirement.practice_blueprint_id,
             )
             for requirement in plan.requirements
         ],
@@ -198,6 +209,7 @@ def learning_plan_for_role(
             resource_id=plan.next_action.resource_id,
             resource_title=plan.next_action.resource_title,
             reason=plan.next_action.reason,
+            blueprint_id=plan.next_action.blueprint_id,
         ),
     )
 
