@@ -113,6 +113,7 @@ class TestAuthenticationIsRequired:
         [
             ("get", "/learning/resources?skill=Python"),
             ("get", "/learning/roles/1/resources"),
+            ("get", "/learning/roles/1/plan"),
             ("get", "/learning/roadmap-tasks/1/resources"),
             ("get", "/learning/resources/1"),
             ("get", "/learning/activity"),
@@ -593,3 +594,143 @@ class TestNoCredentialLeakage:
             "language", "estimated_minutes", "pricing", "description", "verification_status",
             "last_verified_at", "is_official_source",
         }
+
+
+# ------------------------------------------------------------------- M5.3-C learning plan
+
+
+class TestRoleLearningPlan:
+    """The plan endpoint composes existing engines; these assert the HTTP contract around it."""
+
+    def _curated_sde(self, client, db, auth_headers, *, skill="Python", weight=0.9, with_resource=True):
+        roles = client.get("/roles", headers=auth_headers).json()
+        role_id = next(r["id"] for r in roles if r["name"] == "SDE")
+        canonical = SkillVocabulary(
+            key=f"{skill.casefold()}_plan", canonical_name=skill, assessment_type="coding",
+            provenance="seeded", status="active",
+        )
+        db.add(canonical)
+        db.commit()
+        db.refresh(canonical)
+        db.add(SkillAlias(canonical_skill_id=canonical.id, alias=skill, alias_folded=skill.casefold()))
+        db.add(
+            RoleSkillWeightSource(
+                role_id=role_id, canonical_skill_id=canonical.id, skill_name=skill,
+                weight=weight, assessment_type="coding", version=1, provenance="curated",
+                confidence_band="medium", observed_at=datetime.date(2026, 12, 1),
+            )
+        )
+        db.commit()
+        if with_resource:
+            _resource(db, canonical_skill_id=canonical.id)
+        return role_id
+
+    def test_an_unknown_role_is_a_404(self, client, auth_headers):
+        assert client.get("/learning/roles/999999/plan", headers=auth_headers).status_code == 404
+
+    def test_a_role_nobody_has_curated_says_so_with_a_reason(self, client, auth_headers):
+        """The conftest seed gives Data Analyst no weights -- the same honest state the 29 roles
+        M5.3-B3 deliberately refused to curate are in."""
+        roles = client.get("/roles", headers=auth_headers).json()
+        role_id = next(r["id"] for r in roles if r["name"] == "Data Analyst")
+
+        body = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        assert body["insufficient_data"] is True
+        assert body["requirements"] == []
+        assert body["insufficient_data_reason"]
+        assert "Data Analyst" in body["insufficient_data_reason"]
+        assert body["next_action"]["kind"] == "none"
+
+    def test_a_curated_role_returns_a_banded_plan_with_reasons(self, client, db, auth_headers):
+        role_id = self._curated_sde(client, db, auth_headers)
+
+        body = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        assert body["insufficient_data"] is False
+        requirement = body["requirements"][0]
+        assert requirement["skill_name"] == "Python"
+        assert requirement["weight"] == 0.9
+        # A fresh account has demonstrated nothing, so a 0.9 requirement is the thing to do now.
+        assert requirement["priority"] == "focus_now"
+        assert requirement["evidence_state"] == "claimed"
+        assert requirement["objective"]
+        assert requirement["has_resources"] is True
+        assert any("0.9" in reason for reason in requirement["reasons"])
+        assert body["counts"]["focus_now"] == 1
+
+    def test_the_next_action_names_a_resource_the_student_has_not_finished(self, client, db, auth_headers):
+        role_id = self._curated_sde(client, db, auth_headers)
+
+        body = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        assert body["next_action"]["kind"] == "learn"
+        assert body["next_action"]["skill_name"] == "Python"
+        assert body["next_action"]["resource_id"] is not None
+        assert body["next_action"]["reason"]
+
+    def test_a_requirement_with_no_resource_is_named_not_hidden(self, client, db, auth_headers):
+        role_id = self._curated_sde(client, db, auth_headers, skill="Aptitude", with_resource=False)
+
+        body = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        assert body["unresourced_skills"] == ["Aptitude"]
+        assert body["requirements"][0]["has_resources"] is False
+        assert body["requirements"][0]["resources"] == []
+        # Nothing left to consume, so the honest next step is to produce evidence.
+        assert body["next_action"]["kind"] == "prove"
+
+    def test_completing_the_resource_does_not_mark_the_requirement_satisfied(self, client, db, auth_headers):
+        """Finishing a tutorial is not evidence of the skill. If it were enough, a student could
+        clear the whole plan without demonstrating anything."""
+        role_id = self._curated_sde(client, db, auth_headers)
+        plan = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+        resource_id = plan["next_action"]["resource_id"]
+
+        client.put(
+            f"/learning/resources/{resource_id}/progress",
+            json={"state": "COMPLETED"},
+            headers=auth_headers,
+        )
+        after = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        assert after["requirements"][0]["priority"] == "focus_now"
+        assert after["counts"]["satisfied"] == 0
+        # The material is done, so the plan now asks for proof rather than more reading.
+        assert after["next_action"]["kind"] == "prove"
+
+    def test_opening_a_resource_does_not_complete_anything_in_the_plan(self, client, db, auth_headers):
+        role_id = self._curated_sde(client, db, auth_headers)
+        plan = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+        resource_id = plan["next_action"]["resource_id"]
+
+        client.post(f"/learning/resources/{resource_id}/open", json={}, headers=auth_headers)
+        after = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        assert after["next_action"]["kind"] == "learn"
+        assert after["requirements"][0]["resources"][0]["progress"]["state"] == "IN_PROGRESS"
+
+    def test_one_students_progress_does_not_appear_in_anothers_plan(self, client, db, auth_headers, other_headers):
+        role_id = self._curated_sde(client, db, auth_headers)
+        plan = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+        resource_id = plan["next_action"]["resource_id"]
+        client.put(
+            f"/learning/resources/{resource_id}/progress",
+            json={"state": "COMPLETED"},
+            headers=auth_headers,
+        )
+
+        stranger = client.get(f"/learning/roles/{role_id}/plan", headers=other_headers).json()
+
+        assert stranger["next_action"]["kind"] == "learn"
+        assert stranger["requirements"][0]["resources"][0]["progress"] is None
+
+    def test_the_payload_carries_no_percentage(self, client, db, auth_headers):
+        """The product already has five meters. A sixth would read as the others being wrong."""
+        role_id = self._curated_sde(client, db, auth_headers)
+
+        body = client.get(f"/learning/roles/{role_id}/plan", headers=auth_headers).json()
+
+        banned = ("percent", "percentage", "score", "readiness")
+        for key in list(body) + list(body["requirements"][0]):
+            assert not any(word in key.lower() for word in banned), key

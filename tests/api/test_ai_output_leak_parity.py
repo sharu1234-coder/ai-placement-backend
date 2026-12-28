@@ -249,6 +249,19 @@ def _upload_resume(client, auth_headers):
     )
 
 
+def _parse_outcome(client, auth_headers, upload_response):
+    """The deferred parse's outcome, which is where the guarded analysis now lives.
+
+    The upload itself answers 202 with nothing parsed yet, so asserting on its body would
+    assert on an empty shell. Starlette's TestClient runs background tasks before the
+    request returns, so the parse has already finished by the time this reads it.
+    """
+    assert upload_response.status_code == 202
+    resp = client.get(f"/resumes/{upload_response.json()['id']}/status", headers=auth_headers)
+    assert resp.status_code == 200
+    return resp.json()
+
+
 # ==========================================================================================
 # Resume parsing -- no fallback; a leaked parse must leave no analysis behind at all
 # ==========================================================================================
@@ -266,11 +279,10 @@ class TestResumeParsing:
 
         resp = _upload_resume(client, auth_headers)
 
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["parse_status"] == "failed"
+        body = _parse_outcome(client, auth_headers, resp)
+        assert body["state"] == "failed"
         assert body["analysis"] is None
-        _assert_clean(body, "resume upload response")
+        _assert_clean(body, "resume parse status response")
 
         from app.models.resume_analysis import ResumeAnalysis
 
@@ -290,17 +302,17 @@ class TestResumeParsing:
         )
         use_ai({ParsedResume: leaked})
 
-        body = _upload_resume(client, auth_headers).json()
+        body = _parse_outcome(client, auth_headers, _upload_resume(client, auth_headers))
 
-        assert body["parse_status"] == "failed"
-        _assert_clean(body, "resume upload response")
+        assert body["state"] == "failed"
+        _assert_clean(body, "resume parse status response")
 
     def test_an_ordinary_resume_still_parses(self, client, auth_headers, use_ai):
         use_ai()
 
-        body = _upload_resume(client, auth_headers).json()
+        body = _parse_outcome(client, auth_headers, _upload_resume(client, auth_headers))
 
-        assert body["parse_status"] == "completed"
+        assert body["state"] == "completed"
         assert "SQL" in body["analysis"]["skills"]
 
 
@@ -785,8 +797,11 @@ class TestPlacementPath:
 
         resp = client.post("/placement-path/generate", headers=auth_headers)
 
-        assert resp.status_code == 201, "one rejected sentence must not cost the whole path"
-        body = resp.json()
+        assert resp.status_code == 202, "one rejected sentence must not cost the whole path"
+        # The guarded text is in the path, and the path is read from /current now that the
+        # generation is deferred. Asserting on the 202 body would assert on a status line.
+        body = client.get("/placement-path/current", headers=auth_headers).json()
+        assert body is not None, "the generation reported 202 but left no path behind"
         _assert_clean(body, "placement path")
         topics = [t for s in body["stages"] for t in s["topics"]]
         assert all(t["why_it_matters"] for t in topics), "every topic still has a sentence"
@@ -810,7 +825,8 @@ class TestPlacementPath:
             }
         )
 
-        body = client.post("/placement-path/generate", headers=auth_headers).json()
+        assert client.post("/placement-path/generate", headers=auth_headers).status_code == 202
+        body = client.get("/placement-path/current", headers=auth_headers).json()
 
         texts = [t["why_it_matters"] for s in body["stages"] for t in s["topics"]]
         assert BENIGN in texts

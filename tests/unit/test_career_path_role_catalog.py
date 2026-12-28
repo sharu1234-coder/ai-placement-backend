@@ -48,6 +48,26 @@ def test_business_analyst_does_not_false_positive_match_data_analyst():
     assert resolve_role_family("Business Systems Analyst") == "business_analyst"
 
 
+def test_hr_analyst_does_not_resolve_to_the_recruiting_family():
+    """Regression test (M5.3). "hr analyst" was listed as an alias of the HR / Recruitment
+    family, so a student who typed "HR Analyst" was handed the recruiting curriculum --
+    sourcing, interviewing techniques, labor law -- when HR Analyst is people analytics. Role
+    70's own description records that it is distinct from HR Recruiter, so the alias contradicted
+    the role taxonomy.
+
+    None is the correct answer, not a lesser one: this module falls through to
+    career_path.ai_generation when no family matches, which is honest, whereas a confidently
+    wrong family is not. The recruiting aliases that genuinely belong to the family must keep
+    working, so they are asserted here too."""
+    assert resolve_role_family("HR Analyst") is None
+    assert resolve_role_family("Senior HR Analyst") is None
+
+    assert resolve_role_family("HR Recruiter") == "hr_recruiter"
+    assert resolve_role_family("Talent Acquisition") == "hr_recruiter"
+    assert resolve_role_family("HR Generalist") == "hr_recruiter"
+    assert resolve_role_family("People Operations") == "hr_recruiter"
+
+
 def test_resolve_unrecognized_role_returns_none():
     assert resolve_role_family("Blockchain Developer") is None
     assert resolve_role_family("Mechanical Engineer") is None

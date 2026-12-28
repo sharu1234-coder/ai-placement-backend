@@ -1,3 +1,4 @@
+import datetime
 import logging
 import uuid
 from pathlib import Path
@@ -15,7 +16,13 @@ from app.models.placement_path import PlacementPath
 from app.models.resume import Resume
 from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_ats_check import ResumeAtsCheck
-from app.schemas.resume import ResumeAnalysisRead, ResumeSummaryRead, ResumeUploadResponse
+from app.schemas.resume import (
+    ResumeAnalysisRead,
+    ResumeParseStatusRead,
+    ResumeSummaryRead,
+    ResumeUploadResponse,
+)
+from app.services import async_operations, idempotency
 from app.services.ai_boundary import outside_transaction
 from app.services.resume_docx_parsing import ResumeDocxParsingError, parse_docx_bounded
 from app.services.resume_parsing import ResumeParsingError, parse_pdf_bounded
@@ -255,16 +262,27 @@ def _cleanup_after_storage_failure(
     release_resume_slot(db, claim_id)
 
 
-def process_resume_upload(
+def store_resume_upload(
     db: Session,
     profile_id: int,
     filename: str,
     file_bytes: bytes,
-    ai_provider: AIProvider,
     storage: StorageProvider,
     *,
     file_format: str = "pdf",
-) -> ResumeUploadResponse:
+) -> int:
+    """Phase 1: everything that has to happen while the student is still waiting.
+
+    Text extraction, the storage write, the slot bookkeeping and the Resume row -- all of it
+    fast, all of it needing the uploaded bytes, and all of it owning cleanup that can only be
+    done here (an object written to storage with no row pointing at it must be erased before
+    its slot is handed back, and the `except` below is the only place that knows whether a
+    write happened). No AI provider is taken, because nothing in this phase calls one.
+
+    Returns the committed resume's id. The row is durable and reads as `parse_status
+    ="processing"` from the moment this returns, which is what makes phase 2 safe to defer:
+    the student's upload is *kept* whether or not the parse ever runs.
+    """
     # Claimed before any parsing, storage I/O, or DB row: a profile already at its cap is
     # refused for free, without paying for a parse that was always going to be thrown away.
     # See app/services/resume_slots.py for why this is a slot claim and not a COUNT(*) check.
@@ -336,6 +354,31 @@ def process_resume_upload(
     # the profile being deleted mid-parse) still leaves this Resume row in place -- exactly
     # the "preserve legitimate resume history" rule R1.4 was given -- so the slot stays spent
     # too; only resume_service.delete_resume ever frees it again.
+    return resume_id
+
+
+def parse_stored_resume(db: Session, resume_id: int, ai_provider: AIProvider) -> ResumeUploadResponse:
+    """Phase 2: the AI parse -- 98-183s of it -- against a resume that is already safely stored.
+
+    Takes an id and nothing else, which is what makes it runnable from somewhere other than the
+    request that uploaded the file: a background task, or a later retry. The raw text is re-read
+    from the row rather than carried in, so this needs no state handed across a process boundary
+    and the student's resume text is not held in memory any longer than the upload itself needs
+    it.
+
+    Every exit is recorded on the row. On success a ResumeAnalysis is written and `parse_status`
+    becomes "completed"; on a generation failure no analysis is written and it becomes "failed".
+    Nothing here can un-store the resume -- rule R1.4 -- so a failed parse leaves a real resume
+    the student can re-parse by uploading again.
+    """
+    # Read before the AI call, not only after it. When this ran inside the upload request the
+    # row could not disappear between the insert and the parse; deferred, it can -- a student
+    # who uploads and immediately deletes is a real sequence -- and spending three minutes of
+    # model time on a resume that is already gone is work nobody will ever read.
+    resume = db.get(Resume, resume_id)
+    if resume is None:
+        raise AIGenerationError("The resume was removed before it could be parsed.")
+    raw_text = resume.raw_text or ""
 
     parse_failure: Optional[AIGenerationError] = None
     parsed: Optional[ParsedResume] = None
@@ -397,6 +440,30 @@ def process_resume_upload(
     )
 
 
+def process_resume_upload(
+    db: Session,
+    profile_id: int,
+    filename: str,
+    file_bytes: bytes,
+    ai_provider: AIProvider,
+    storage: StorageProvider,
+    *,
+    file_format: str = "pdf",
+) -> ResumeUploadResponse:
+    """Store, then parse, in one blocking call -- the original whole, unchanged in behaviour.
+
+    The upload route no longer takes this path: it runs phase 1 and defers phase 2, so the
+    student is not held for three minutes. This remains because store-then-parse-synchronously
+    is still the right shape everywhere the caller genuinely wants the finished analysis before
+    it continues, and because keeping the composition here means the two phases are known to
+    compose -- the ordering is asserted by every existing caller rather than by a comment.
+    """
+    resume_id = store_resume_upload(
+        db, profile_id, filename, file_bytes, storage, file_format=file_format
+    )
+    return parse_stored_resume(db, resume_id, ai_provider)
+
+
 def read_uploaded_resume(db: Session, profile_id: int, resume_id: int) -> Optional[ResumeUploadResponse]:
     """An earlier upload as process_resume_upload would have returned it, or None.
 
@@ -411,6 +478,58 @@ def read_uploaded_resume(db: Session, profile_id: int, resume_id: int) -> Option
     return ResumeUploadResponse(
         id=resume.id,
         parse_status=resume.parse_status,
+        analysis=get_resume_analysis(db, resume.id, profile_id),
+    )
+
+
+def parse_state_for(resume: Resume, now: Optional[datetime.datetime] = None) -> str:
+    """The honest parse state, which is `parse_status` plus the one thing a column cannot know.
+
+    `parse_status="processing"` means "a parse was started". It cannot mean "a parse is running",
+    because the process that was running it may be gone -- and since the parse was moved off the
+    request, that is no longer a theoretical window. A row left at "processing" indefinitely
+    would have the client polling forever against a state that will never change on its own.
+
+    So a parse still "processing" past `idempotency.CLAIM_TIMEOUT` reads as `unconfirmed`:
+    the same timeout, and the same word, that `async_operations` uses for a claim whose worker
+    died, because it is the same situation and a student should not have to learn two
+    vocabularies for it. Not "failed" -- the parse may have succeeded and died before writing
+    it down, and a resume reported as failed when it may have parsed is worse than one reported
+    as uncertain.
+
+    Derived, never written back. The column keeps meaning exactly what it has always meant, and
+    nothing here takes a write lock on a read.
+    """
+    if resume.parse_status != "processing":
+        return resume.parse_status
+    started = resume.created_at
+    reference = now or datetime.datetime.now(datetime.timezone.utc)
+    # Rows predating timezone-aware defaults, and SQLite's naive DATETIME round-trip, both hand
+    # back a naive datetime; comparing one to an aware `now` raises. Treated as UTC, which is
+    # what every writer in this codebase stores.
+    if started is not None and started.tzinfo is None:
+        started = started.replace(tzinfo=datetime.timezone.utc)
+    if started is None or started < reference - idempotency.CLAIM_TIMEOUT:
+        return async_operations.STATE_UNCONFIRMED
+    return async_operations.STATE_PROCESSING
+
+
+def read_parse_status(
+    db: Session, profile_id: int, resume_id: int
+) -> Optional[ResumeParseStatusRead]:
+    """What a client polls after an upload returns 202, or None when the resume isn't theirs.
+
+    Carries the analysis once there is one, so a client that polls to completion does not then
+    need a second round trip to read what it was waiting for.
+    """
+    resume = db.get(Resume, resume_id)
+    if resume is None or resume.profile_id != profile_id:
+        return None
+    state = parse_state_for(resume)
+    return ResumeParseStatusRead(
+        id=resume.id,
+        state=state,
+        detail=async_operations.detail_for(state),
         analysis=get_resume_analysis(db, resume.id, profile_id),
     )
 

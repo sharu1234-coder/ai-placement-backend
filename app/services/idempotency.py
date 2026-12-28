@@ -588,15 +588,29 @@ _BUSINESS_PREFIX = f"biz{_BUSINESS_MARK}"
 #:   produced". Treating a settled claim as a replay here would not be caution. It would delete
 #:   the feature.
 #:
-#:   So a settled claim answers only a request that watched this generation run -- one that found
-#:   the claim in flight and waited for it. Such a request is a concurrent duplicate by
-#:   construction and is entitled to the winner's result. A request that finds the claim already
-#:   settled never overlapped anything, so it is a new deliberate operation and takes it over.
+#:   So a settled claim answers only a request that overlapped this generation. Such a request is
+#:   a concurrent duplicate by construction and is entitled to the winner's result; one that
+#:   began after the generation had already finished is a new deliberate operation and takes the
+#:   claim over.
 #:
-#: Deciding that by "did I wait?" rather than by a time window is what makes it exact. A window
-#: would be a guess about how quickly a student can mean two different things, and it would be
-#: wrong in both directions: too short and a duplicate buys a second 163-second generation, too
-#: long and a deliberate regeneration silently returns the old path and looks broken.
+#: Overlap is decided by comparing instants, not by a time window. A window would be a guess
+#: about how quickly a student can mean two different things, and it would be wrong in both
+#: directions: too short and a duplicate buys a second 163-second generation, too long and a
+#: deliberate regeneration silently returns the old path and looks broken.
+#:
+#: This file used to decide overlap by "did I wait?" alone, and said so here: *"a request that
+#: finds the claim already settled never overlapped anything"*. That is false, and CI proved it
+#: (D-15). A duplicate whose first read of the row lands in the microseconds after the owner's
+#: settle never observes anything to wait for, yet it was inside the engine the whole time the
+#: generation ran. `waited` records what a request saw, which proves overlap when true and says
+#: nothing when false; `started_at` against the claim's `completed_at` answers the rest. Both are
+#: needed -- see [_overlapped].
+#:
+#: The bug was reachable only once generation moved off the request thread. While `perform` ran
+#: inline the claim stayed "claimed" for the whole ~163 seconds, so every straggler found it in
+#: flight and set `waited`; deferred to a background task, "claimed" to "succeeded" can take
+#: milliseconds, and the gap this note used to deny became a window five concurrent requests
+#: could land in.
 REPLAY = "replay"
 REGENERATE = "regenerate"
 
@@ -616,6 +630,30 @@ def business_key(operation: str, identity: Mapping[str, Any]) -> str:
         return plain
     digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
     return f"{_BUSINESS_PREFIX}{digest}"[:_MAX_KEY_LENGTH]
+
+
+def _overlapped(record: "OperationClaim", started_at: datetime.datetime) -> bool:
+    """Did the generation this claim records finish at or after `started_at`?
+
+    If it did, the request that began then was inside the engine while that generation was still
+    running, and is a concurrent duplicate however late its own first read of the row happened to
+    land.
+
+    Reads one column that `settle` already writes, so there is no new state and no new write
+    path. `completed_at` is never null on a succeeded row; a null is treated as "overlap not
+    provable", which is this function returning the behaviour that existed before it did -- a
+    pre-existing answer rather than a fresh guess.
+
+    The comparison is `>=` rather than `>` because the ambiguous case -- the two instants landing
+    in the same tick -- is better resolved towards replay: that costs a student a regeneration
+    they can ask for again, where the other way round quietly spends a second generation. It is
+    the same asymmetry that makes REPLAY the safer default for `on_settled`.
+
+    Both timestamps come from `_utcnow()`, the wall clock this module already compares against
+    for `CLAIM_TIMEOUT` in `_is_stale`, so cross-worker clock agreement is an assumption the
+    design was already making rather than one introduced here.
+    """
+    return record.completed_at is not None and record.completed_at >= started_at
 
 
 def run_business_once(
@@ -653,10 +691,13 @@ def run_business_once(
     request_fingerprint = fingerprint(operation, dict(identity))
     deadline = time.monotonic() + BUSINESS_WAIT.total_seconds()
     delay = BUSINESS_POLL_FIRST
-    #: Whether this request ever found the claim in flight. For a REGENERATE operation this is
-    #: the entire distinction between "I am a concurrent duplicate, give me the winner's result"
-    #: and "I am a new deliberate request, let me generate" -- and it is a fact about this
-    #: request, which is why no amount of looking at the row can substitute for it.
+    #: When this request entered the engine. Half of the overlap test: a claim that settled at or
+    #: after this instant was still running when this request arrived, whatever this request
+    #: managed to observe. See [_overlapped].
+    started_at = _utcnow()
+    #: Whether this request ever found the claim in flight. The other half, and still
+    #: load-bearing: it is the only thing that proves overlap with a generation that has *not*
+    #: settled yet, and it is a fact about this request rather than about the row.
     waited = False
 
     while True:
@@ -687,7 +728,9 @@ def run_business_once(
                 # held, and the student whose request happened to lose a microsecond race still
                 # saw an error. Measured, not guessed: it was the first failure this file found.
                 continue
-        elif existing.status == "succeeded" and (on_settled == REPLAY or waited):
+        elif existing.status == "succeeded" and (
+            on_settled == REPLAY or waited or _overlapped(existing, started_at)
+        ):
             # No replay window here, on purpose -- see the section note above. The claim says a
             # generation finished; whether the resource survived is the resource's own business.
             done = read_back(existing.result_id)
@@ -719,7 +762,8 @@ def run_business_once(
             continue
         else:
             # "failed", "abandoned", a claim whose worker died mid-generation, or -- for a
-            # REGENERATE operation -- one that had already succeeded before this request arrived.
+            # REGENERATE operation -- one that had already succeeded *and finished* before this
+            # request arrived, which is now checked rather than inferred from not having waited.
             # Nothing is owed to this request in any of those cases, so it takes the claim over.
             outcome = _reclaim(db, existing, now=now)
 

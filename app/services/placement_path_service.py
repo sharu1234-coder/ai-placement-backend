@@ -129,12 +129,20 @@ def _weak_skill_tags(db: Session, profile_id: int) -> frozenset:
     return frozenset(w.skill_tag for w in weaknesses)
 
 
-def generate_placement_path(db: Session, profile_id: int, ai_provider: AIProvider) -> PlacementPathRead:
-    """Resume skills -> matched tracks -> deterministic topic tree -> batched AI explanations
-    (never blocking) -> persist. If an active path already exists it is superseded (never
-    deleted), and any topic whose (track_key, topic_key) still exists in the newly built tree
-    carries its status/completed_via/practice_blueprint_id forward -- regeneration never
-    silently discards progress."""
+def build_generation_specs(db: Session, profile_id: int) -> List[rules.TopicSpec]:
+    """Everything a generation needs before the model is called, and every reason it cannot run.
+
+    Pulled out of `generate_placement_path` so the route can answer "can this student generate a
+    path at all" *before* it returns 202 and stops being able to tell them. Both failures here
+    are the student's own situation rather than an error -- no resume analysed yet, or a resume
+    with nothing placement-relevant in it -- and both deserve the 422 they have always had, said
+    to someone who is still listening.
+
+    Cheap and deterministic on purpose: two indexed reads and a pure rules pass, no AI, no
+    writes. The route runs it, then the deferred generation runs it again rather than carrying
+    the result across the handoff -- re-reading is a few milliseconds, and a spec list built from
+    a resume that changed in between would be worse than one built twice.
+    """
     resume_skills = latest_resume_skills(db, profile_id)  # propagates NoResumeAnalysisError
 
     matched = rules.match_domain_tracks(resume_skills)
@@ -142,6 +150,16 @@ def generate_placement_path(db: Session, profile_id: int, ai_provider: AIProvide
     specs = rules.build_topic_specs(matched, languages)
     if not specs:
         raise NoPlacementRelevantSkillsError("No placement-relevant resume skills found")
+    return specs
+
+
+def generate_placement_path(db: Session, profile_id: int, ai_provider: AIProvider) -> PlacementPathRead:
+    """Resume skills -> matched tracks -> deterministic topic tree -> batched AI explanations
+    (never blocking) -> persist. If an active path already exists it is superseded (never
+    deleted), and any topic whose (track_key, topic_key) still exists in the newly built tree
+    carries its status/completed_via/practice_blueprint_id forward -- regeneration never
+    silently discards progress."""
+    specs = build_generation_specs(db, profile_id)
 
     # The AI work first, outside any transaction and before anything is read that the write needs
     # (F12-07). `specs` is a deterministic plain structure, so the explanations need nothing else.

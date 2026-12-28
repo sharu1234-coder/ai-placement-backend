@@ -1117,7 +1117,13 @@ _register(
                 "hr recruiter",
                 "talent acquisition",
                 "hr generalist",
-                "hr analyst",
+                # "hr analyst" is deliberately NOT an alias of this family. Role 70 (HR Analyst)
+                # is people analytics; its own description records that it is distinct from
+                # HR Recruiter. Listing it here handed a student who typed "HR Analyst" the
+                # recruiting curriculum -- sourcing, interviewing, labor law -- instead of the
+                # analytics one. Removing it lets resolve_role_family return None, which this
+                # module's docstring already defines as the honest outcome: fall through to
+                # career_path.ai_generation rather than serve a confidently wrong family.
                 "people operations",
             }
         ),

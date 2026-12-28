@@ -7,6 +7,14 @@ already shared by Career Twin/Skill Passport. `reasons` is always built from the
 that drove the decision, in Python, before returning -- never asked of the AI after the fact --
 so a recommendation is explainable by construction, never a black box.
 
+M5.3-E added one more read and no new ranking. Until then this module contained no reference to
+learning resources at all: it could say "Learn SQL" while a curated, verified catalogue of SQL
+material sat one table away, and the student was left to go and find it. `_attach_next_steps`
+closes that -- it runs *after* the ladder has chosen, and gives the surviving actions the
+specific resource to open and the practice assessment their own Career Path already has
+attached. The tiers, their order and their confidence bands are untouched; nothing about what
+gets recommended changed, only whether the recommendation comes with the thing it is asking for.
+
 Tier 2 ("repeated weakness") is a real, if provisional, signal: a weakness confirmed by 2+
 independent sources (e.g. both a JD gap and a test result) already existing in
 weakness_service's output. A precise cross-session occurrence counter arrives later with
@@ -25,12 +33,18 @@ from sqlalchemy.orm import Session
 
 from app.models.career_path import CareerPath
 from app.models.career_path_project import CareerPathProject
+from app.models.career_path_skill_item import CareerPathSkillItem
 from app.models.job_description import JobDescription
 from app.models.placement_path import PlacementPath
 from app.models.placement_path_topic import PlacementPathTopic
 from app.models.profile import StudentProfile
 from app.schemas.next_best_action import NextBestActionItem, NextBestActionRead
-from app.services import application_outcome, evidence_engine
+from app.services import (
+    application_outcome,
+    evidence_engine,
+    learning_resources,
+    skill_vocabulary,
+)
 from app.services.role_context import resolve_role_context
 from app.services.weakness_service import WeaknessItem, compute_weaknesses
 
@@ -349,6 +363,107 @@ def _build_candidates(
     return candidates
 
 
+#: Which action types are worth looking for material for. A resume rewrite or a roadmap topic
+#: is not something the learning catalogue stocks, and querying for it would be a read that can
+#: only ever come back empty.
+_RESOURCE_SEEKING_TYPES = ("learn", "practice")
+
+
+def _attach_next_steps(
+    db: Session, profile_id: int, actions: List[NextBestActionItem]
+) -> List[NextBestActionItem]:
+    """Give each ranked action the specific thing to open, where one genuinely exists.
+
+    **Run after ranking, never during it.** The ladder in `_build_candidates` stops querying the
+    moment it has enough actions, which is what keeps the single-action callers -- Today's
+    Mission and Career Strategy's bottleneck -- reading exactly the rows they always read. Doing
+    this lookup inside the ladder would put a catalogue query behind every candidate including
+    the ones that get discarded. Here it costs at most one indexed query per action that
+    survived, so the `limit=1` callers pay for exactly one.
+
+    What this does *not* do: invent anything. A skill with nothing curated keeps `resource_id`
+    None and gains no reason line about material that does not exist. The reasons added here are
+    built in Python from stored columns -- a title, a provider, a difficulty -- never asked of a
+    model, which is the same rule the rest of this module already follows.
+    """
+    # Identity, not equality: these are Pydantic models, whose __eq__ compares field values, so
+    # a membership test would be answering "is an action like this one in the list" rather than
+    # "is this the action".
+    wanted = {
+        id(action)
+        for action in actions
+        if action.skill and action.action_type in _RESOURCE_SEEKING_TYPES
+    }
+    if not wanted:
+        return actions
+
+    # The practice blueprints the student's own Career Path already attached to these skills.
+    # One query for all of them, matched on the folded skill name so "Data Structures" and
+    # "data structures" are the same skill here exactly as they are everywhere else.
+    blueprint_by_skill: dict = {}
+    path = (
+        db.query(CareerPath)
+        .filter(CareerPath.profile_id == profile_id, CareerPath.is_primary.is_(True))
+        .first()
+    )
+    if path is not None:
+        items = (
+            db.query(CareerPathSkillItem)
+            .filter(
+                CareerPathSkillItem.career_path_id == path.id,
+                CareerPathSkillItem.practice_blueprint_id.isnot(None),
+            )
+            .all()
+        )
+        for item in items:
+            blueprint_by_skill.setdefault(
+                skill_vocabulary.fold_skill_name(item.skill_key), item.practice_blueprint_id
+            )
+
+    enriched: List[NextBestActionItem] = []
+    for action in actions:
+        if id(action) not in wanted:
+            enriched.append(action)
+            continue
+
+        updates: dict = {}
+        reasons = list(action.reasons)
+
+        matches = learning_resources.resources_for_skill(
+            db,
+            action.skill,
+            limit=1,
+            is_gap=True,
+            basis=learning_resources.BASIS_SKILL_GAP,
+        )
+        if matches:
+            resource = matches[0].resource
+            updates.update(
+                resource_id=resource.id,
+                resource_title=resource.title,
+                resource_url=resource.url,
+            )
+            # Named, so the student can see *why this one* rather than being handed a link and
+            # asked to trust it. Both halves are stored columns.
+            reasons.append(
+                f"{resource.title} ({resource.provider}) is a verified {resource.difficulty} "
+                f"resource for this skill."
+            )
+
+        blueprint_id = blueprint_by_skill.get(
+            skill_vocabulary.fold_skill_name(action.skill)
+        )
+        if blueprint_id is not None:
+            updates["blueprint_id"] = blueprint_id
+            reasons.append("Your Career Path already has a practice round set up for this.")
+
+        if not updates:
+            enriched.append(action)
+            continue
+        enriched.append(action.model_copy(update={**updates, "reasons": reasons}))
+    return enriched
+
+
 def _live_interview_action(applications) -> Optional[NextBestActionItem]:
     """The maintenance fallback, when a real application is sitting at the interview stage.
 
@@ -413,12 +528,14 @@ def get_actions(db: Session, profile: StudentProfile, limit: int = MAX_ACTIONS) 
 
     actions = _build_candidates(db, profile, context, evidence_by_skill, skills, limit)[:limit]
     if actions:
-        return actions
+        # Ranking first, then the specific resource for whatever survived. The order matters:
+        # see _attach_next_steps for why the lookup cannot live inside the ladder.
+        return _attach_next_steps(db, profile.id, actions)
     # Nothing measured is urgent. Only now does a live application get a say, and only to
     # choose between two non-urgent suggestions -- one query, run on the branch that would
     # otherwise return generic maintenance, so the common path costs nothing.
     live = _live_interview_action(application_outcome.context_for_profile(db, profile.id))
-    return [live or _maintenance_action(skills, evidence_by_skill)]
+    return _attach_next_steps(db, profile.id, [live or _maintenance_action(skills, evidence_by_skill)])
 
 
 def get_next_best_action(db: Session, profile: StudentProfile) -> NextBestActionRead:

@@ -6,7 +6,7 @@ below report the underlying state instead and let the client render it honestly.
 """
 
 import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -126,3 +126,71 @@ class RecordAccessRequest(BaseModel):
     """Notes that the student opened the resource. Does not complete anything."""
 
     roadmap_task_id: Optional[int] = None
+
+
+class PlanProjectRead(BaseModel):
+    """A project from the student's own Career Path that demonstrates this skill.
+
+    Theirs, not a generic suggestion: these rows come from `career_path_projects`, generated
+    for their target role. A student with no Career Path yet gets an empty list rather than a
+    placeholder, because there is genuinely nothing of theirs to show.
+    """
+
+    id: int
+    title: str
+    difficulty: str
+    status: str  # not_started | in_progress | completed
+
+
+class PlanRequirementRead(BaseModel):
+    """One role requirement inside a learning plan, with this student's position on it.
+
+    No percentage here either (see the module docstring). `priority` is a band and `counts` on
+    the parent is a tally; `evidence_state` and `confidence_band` are the evidence engine's own
+    vocabulary, passed through so this screen cannot disagree with the Skill Passport.
+    """
+
+    skill_name: str
+    weight: float
+    assessment_type: str
+    evidence_state: str  # claimed | supported | strong | verified | stale
+    confidence_band: str  # none | low | moderate | high | very_high
+    priority: str  # focus_now | build_next | maintain | satisfied
+    objective: str
+    reasons: List[str]
+    #: False means nothing verified has been curated for this skill yet. Reported, not hidden.
+    has_resources: bool
+    resources: List[ResourceRecommendationRead]
+    #: The student's own projects demonstrating this skill, and the practice assessment
+    #: their Career Path already attached to it. Reading material teaches a skill; these two
+    #: are how it gets applied and proved, which is why a plan that offered only resources
+    #: was half a plan. Empty and None respectively when the student has no Career Path.
+    projects: List[PlanProjectRead] = []
+    practice_blueprint_id: Optional[int] = None
+
+
+class NextActionRead(BaseModel):
+    """The single next step. `kind` is learn | prove | none -- see learning_plan."""
+
+    kind: str
+    skill_name: Optional[str] = None
+    resource_id: Optional[int] = None
+    resource_title: Optional[str] = None
+    reason: str
+    #: Set only on a `prove` action whose skill already has a practice assessment, so the
+    #: client can offer the round rather than only naming it. Never minted for the occasion.
+    blueprint_id: Optional[int] = None
+
+
+class RoleLearningPlanRead(BaseModel):
+    role_id: int
+    role_name: str
+    requirements: List[PlanRequirementRead]
+    #: Requirements of this role that no curated resource serves.
+    unresourced_skills: List[str]
+    #: True when the role holds no curated requirements at all; the reason says why in words.
+    insufficient_data: bool
+    insufficient_data_reason: Optional[str] = None
+    #: priority band -> number of requirements in it.
+    counts: Dict[str, int]
+    next_action: NextActionRead

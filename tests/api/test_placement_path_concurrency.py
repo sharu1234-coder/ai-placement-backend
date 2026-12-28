@@ -277,6 +277,43 @@ def business_claims(engine):
         ).all()
 
 
+def request_claim_results(engine):
+    """The path id each request's own claim settled with.
+
+    This replaces `{r.json()["id"] for r in responses}`. The 202 handoff carries no path id --
+    it cannot, the path does not exist when the response is composed -- so the question "was
+    every request answered with the one authoritative path" is now asked of the claims, which is
+    where that answer is actually recorded and always was. Stronger than the response-body form
+    rather than weaker: a request whose claim settled with a different id fails here even if its
+    response body were correct, and a request that settled with nothing at all fails too.
+    """
+    with engine.connect() as connection:
+        return {
+            row.result_id
+            for row in connection.execute(
+                text(
+                    "SELECT result_id FROM operation_claims"
+                    " WHERE operation = 'placement_path.generate'"
+                    " AND idempotency_key NOT LIKE 'biz@%'"
+                    " AND status = 'succeeded'"
+                )
+            ).all()
+        }
+
+
+def current_id(client, headers):
+    """This student's active path id, read the way their phone reads it after a 202."""
+    body = client.get("/placement-path/current", headers=headers).json()
+    assert body is not None, "the generation reported 202 but left no path behind"
+    return body["id"]
+
+
+def generation_state(client, headers):
+    resp = client.get("/placement-path/status", headers=headers)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
 def await_claims(engine, expected, deadline=GATE_TIMEOUT) -> int:
     """Block until `expected` requests have each taken their own request claim.
 
@@ -355,10 +392,10 @@ def test_concurrent_generations_produce_one_path_and_one_generation(
         f"responses were {describe(responses)}"
     )
     assert duplicates(engine) == []
-    assert all(r.status_code == 201 for r in responses), describe(responses)
-    returned = {r.json()["id"] for r in responses}
-    assert returned == {stored_active[0].id}, (
-        f"every request must be answered with the one authoritative path; got {returned}"
+    assert all(r.status_code == 202 for r in responses), describe(responses)
+    settled = request_claim_results(engine)
+    assert settled == {stored_active[0].id}, (
+        f"every request's claim must settle on the one authoritative path; got {settled}"
     )
     assert len(business_claims(engine)) == 1, business_claims(engine)
 
@@ -380,7 +417,8 @@ def test_ten_concurrent_generations_still_produce_one_path_and_one_generation(
         f"ten requests ran the model {provider.calls} time(s) and left "
         f"{len(stored_active)} active path(s)"
     )
-    assert all(r.status_code == 201 for r in responses), describe(responses)
+    assert all(r.status_code == 202 for r in responses), describe(responses)
+    assert request_claim_results(engine) == {stored_active[0].id}
 
 
 def test_the_read_path_returns_the_authoritative_active_path(
@@ -400,7 +438,8 @@ def test_the_read_path_returns_the_authoritative_active_path(
     stored_active = active(engine, profile_id)
     assert len(stored_active) == 1
     assert current["id"] == stored_active[0].id
-    assert {r.json()["id"] for r in responses} == {current["id"]}
+    assert all(r.status_code == 202 for r in responses), describe(responses)
+    assert request_claim_results(engine) == {current["id"]}
 
 
 # --- regeneration, which this endpoint exists to do ----------------------------------------
@@ -420,18 +459,20 @@ def test_a_later_deliberate_regeneration_still_generates_and_supersedes(
     provider.gated = False
 
     first = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": key()})
-    assert first.status_code == 201, first.text
+    assert first.status_code == 202, first.text
+    first_id = current_id(client, headers)
     second = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": key()})
 
-    assert second.status_code == 201, second.text
+    assert second.status_code == 202, second.text
+    second_id = current_id(client, headers)
     assert provider.calls == 2, "a deliberate regeneration is a second operation"
-    assert second.json()["id"] != first.json()["id"]
+    assert second_id != first_id, "the Generate button must not silently do nothing"
     all_paths = paths(engine, profile_id)
     assert len(all_paths) == 2, all_paths
     assert [r.status for r in all_paths] == ["superseded", "active"], (
         f"the old path is superseded, never deleted: {all_paths}"
     )
-    assert active(engine, profile_id)[0].id == second.json()["id"]
+    assert active(engine, profile_id)[0].id == second_id
 
 
 def test_regeneration_still_works_after_a_concurrent_collapse(
@@ -451,10 +492,10 @@ def test_regeneration_still_works_after_a_concurrent_collapse(
     provider.gate.clear()
     again = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": key()})
 
-    assert again.status_code == 201, again.text
+    assert again.status_code == 202, again.text
     assert provider.calls == 2
     assert len(active(engine, profile_id)) == 1
-    assert active(engine, profile_id)[0].id == again.json()["id"]
+    assert active(engine, profile_id)[0].id == current_id(client, headers)
     assert len(paths(engine, profile_id)) == 2
     claims = business_claims(engine)
     assert len(claims) == 1, f"the claim is reused, not accumulated: {claims}"
@@ -481,9 +522,13 @@ def test_a_transport_replay_of_one_request_still_generates_once(
     first = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": same_key})
     second = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": same_key})
 
-    assert (first.status_code, second.status_code) == (201, 201), describe([first, second])
+    assert (first.status_code, second.status_code) == (202, 202), describe([first, second])
     assert provider.calls == 1, "a retransmission must not buy a second generation"
-    assert first.json()["id"] == second.json()["id"]
+    # The replay is answered from the request claim, which by now holds the finished generation,
+    # so the second response reports the settled state rather than starting another one. That it
+    # names the path at all is the proof the replay resolved rather than re-ran.
+    assert second.json()["state"] == "completed", describe([second])
+    assert second.json()["path_id"] == current_id(client, headers)
     assert len(paths(engine, profile_id)) == 1, "and must not retire the path it just produced"
 
 
@@ -525,11 +570,11 @@ def test_two_students_generate_independently(client, engine, sessions, provider)
     first = client.post("/placement-path/generate", headers={**first_headers, "Idempotency-Key": key()})
     second = client.post("/placement-path/generate", headers={**second_headers, "Idempotency-Key": key()})
 
-    assert (first.status_code, second.status_code) == (201, 201), describe([first, second])
+    assert (first.status_code, second.status_code) == (202, 202), describe([first, second])
     assert provider.calls == 2, "two students are two business operations"
     assert len(active(engine, first_profile)) == 1
     assert len(active(engine, second_profile)) == 1
-    assert first.json()["id"] != second.json()["id"]
+    assert current_id(client, first_headers) != current_id(client, second_headers)
     claims = business_claims(engine)
     assert len({c.idempotency_key for c in claims}) == 2, (
         f"each student must derive their own business claim; got {claims}. One shared key would "
@@ -553,11 +598,15 @@ def test_one_students_generation_never_returns_another_students_path(
     first = client.post("/placement-path/generate", headers={**first_headers, "Idempotency-Key": key()})
     second = client.post("/placement-path/generate", headers={**second_headers, "Idempotency-Key": key()})
 
+    assert (first.status_code, second.status_code) == (202, 202), describe([first, second])
     first_current = client.get("/placement-path/current", headers=first_headers).json()
     second_current = client.get("/placement-path/current", headers=second_headers).json()
 
-    assert first_current["id"] == first.json()["id"]
-    assert second_current["id"] == second.json()["id"]
+    # Each student's own status endpoint names their own path and never the other's. This is
+    # the ownership assertion the response body used to carry, asked of the endpoint that
+    # carries it now.
+    assert generation_state(client, first_headers)["path_id"] == first_current["id"]
+    assert generation_state(client, second_headers)["path_id"] == second_current["id"]
     assert first_current["id"] != second_current["id"]
     assert active(engine, first_profile)[0].id != active(engine, second_profile)[0].id
 
@@ -609,7 +658,8 @@ def test_the_table_itself_refuses_a_second_active_path(client, engine, sessions,
     headers, profile_id = signup(client, sessions)
     provider.gated = False
     created = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": key()})
-    assert created.status_code == 201, created.text
+    assert created.status_code == 202, created.text
+    assert len(active(engine, profile_id)) == 1, "the deferred generation must have landed"
 
     with pytest.raises(IntegrityError):
         with engine.begin() as connection:
@@ -662,13 +712,20 @@ def test_a_generation_that_fails_outright_leaves_the_path_generatable(
     finally:
         service.generate_placement_path = original
 
-    assert broken.status_code == 500, describe([broken])
+    # 202, not 500. The generation is no longer inside the request, so the request cannot fail
+    # with it -- and that is the point: a phone that has already been told "started" learns the
+    # outcome from the status endpoint, which must say `failed` rather than stay `processing`
+    # forever. A failure the client can never see is the worst version of this.
+    assert broken.status_code == 202, describe([broken])
     assert calls["n"] == 1
     assert paths(engine, profile_id) == [], "a failure must leave no path behind"
+    failed_state = generation_state(client, headers)
+    assert failed_state["state"] == "failed", failed_state
+    assert failed_state["path_id"] is None, "a failed generation has no path to name"
 
     retry = client.post("/placement-path/generate", headers={**headers, "Idempotency-Key": key()})
 
-    assert retry.status_code == 201, f"a failed generation must stay retryable: {retry.text}"
+    assert retry.status_code == 202, f"a failed generation must stay retryable: {retry.text}"
     assert len(active(engine, profile_id)) == 1
     claims = business_claims(engine)
     assert [c.status for c in claims] == ["succeeded"], (
@@ -681,8 +738,16 @@ def test_a_student_with_no_usable_resume_is_refused_without_holding_a_claim(
 ):
     """The 422 paths raise before the model runs, and must not leave a claim behind.
 
-    Worth pinning: both refusals happen inside the business claim, so a release that did not fire
-    would lock the student out of generating a path once they *did* upload a resume.
+    Still a 422 on the request itself, deliberately. Making the generation asynchronous moved
+    the *generation* off the request, not the question of whether one is possible at all --
+    deferring "upload a resume first" would turn a sentence the student can act on into a wait
+    ending in a generic failure.
+
+    What changed is where the refusal happens. It used to run inside both claims and depend on a
+    release firing to avoid locking the student out once they *did* upload a resume; the route
+    now validates before claiming anything, so there is no claim to release and no window in
+    which a missed release could lock them out. The assertion below asserts that stronger
+    outcome -- no claim row at all -- rather than the old one.
     """
     headers, profile_id = signup(client, sessions, skills=["Cooking", "Photography"])
     provider.gated = False
@@ -691,6 +756,10 @@ def test_a_student_with_no_usable_resume_is_refused_without_holding_a_claim(
 
     assert refused.status_code == 422, describe([refused])
     assert provider.calls == 0
-    claims = business_claims(engine)
-    assert [c.status for c in claims] == ["failed"], claims
+    assert business_claims(engine) == [], "a refusal must not take the business claim"
+    assert request_claims(engine) == 0, "nor a request claim, which would 409 the real attempt"
     assert paths(engine, profile_id) == []
+
+    # And the refusal is not recorded as an attempt the student has to wait out: the status
+    # endpoint says there is nothing running, not that something is processing.
+    assert generation_state(client, headers)["state"] == "none"
