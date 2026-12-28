@@ -3,6 +3,7 @@ from typing import Optional
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Header,
@@ -21,9 +22,14 @@ from app.api.idempotency_errors import idempotency_http_error
 from app.api.upload_utils import read_upload_limited
 from app.core.rate_limit import limiter
 from app.models.user import User
-from app.schemas.resume import ResumeAnalysisRead, ResumeSummaryRead, ResumeUploadResponse
+from app.schemas.resume import (
+    ResumeAnalysisRead,
+    ResumeParseStatusRead,
+    ResumeSummaryRead,
+    ResumeUploadResponse,
+)
 from app.schemas.resume_ats_check import AtsCheckListItemRead, AtsCheckReportRead, CreateAtsCheckRequest
-from app.services import idempotency
+from app.services import async_operations, idempotency
 from app.services.ats_check_service import generate_ats_check, get_ats_check, list_ats_checks
 from app.services.profile_service import get_or_create_profile
 from app.services.resume_service import (
@@ -35,8 +41,10 @@ from app.services.resume_service import (
     get_latest_resume,
     get_resume_analysis,
     get_resume_file,
-    process_resume_upload,
+    parse_stored_resume,
+    read_parse_status,
     read_uploaded_resume,
+    store_resume_upload,
 )
 from app.services.resume_slots import ResumeLimitReached
 from app.storage.erasure import IMMEDIATE_ATTENTION_CODES, PROTECTED_ERROR_CODES
@@ -74,10 +82,11 @@ def _sniff_file_format(file_bytes: bytes) -> Optional[str]:
     return None
 
 
-@router.post("", response_model=ResumeUploadResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=ResumeUploadResponse, status_code=status.HTTP_202_ACCEPTED)
 @limiter.limit("10/hour")
 async def upload_resume(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -110,19 +119,22 @@ async def upload_resume(
 
     async def perform() -> tuple[object, int]:
         try:
-            # process_resume_upload does blocking PDF/DOCX parsing + a blocking AI call; this
-            # route is async (needed for `await file.read()`), and an async route runs directly
-            # on the event loop rather than being auto-threadpooled the way a plain `def` route
-            # is -- see the identical fix in app/api/interviews.py's submit_audio_answer for
-            # the full explanation (found via live testing: a concurrent request froze while
-            # this ran uncovered).
-            created = await run_in_threadpool(
-                process_resume_upload,
+            # store_resume_upload does blocking PDF/DOCX parsing and a blocking storage write;
+            # this route is async (needed for `await file.read()`), and an async route runs
+            # directly on the event loop rather than being auto-threadpooled the way a plain
+            # `def` route is -- see the identical fix in app/api/interviews.py's
+            # submit_audio_answer for the full explanation (found via live testing: a concurrent
+            # request froze while this ran uncovered).
+            #
+            # Phase 1 only. The 98-183s AI parse that used to run here is scheduled below, so
+            # this request now returns in the time a file write takes rather than in the time a
+            # language model takes.
+            resume_id = await run_in_threadpool(
+                store_resume_upload,
                 db,
                 profile.id,
                 file.filename or default_filename,
                 file_bytes,
-                ai_provider,
                 storage,
                 file_format=file_format,
             )
@@ -144,7 +156,24 @@ async def upload_resume(
                     "not be confirmed"
                 ),
             )
-        return created, created.id
+        # Scheduled inside `perform`, and therefore exactly once per real upload: a replayed
+        # Idempotency-Key is answered by run_once_async without ever entering this body, so a
+        # retransmission cannot buy a second three-minute parse of a resume already being
+        # parsed. The session factory is bound to this request's engine rather than to
+        # SessionLocal, which is what lets the test suite observe the deferred write.
+        background_tasks.add_task(
+            async_operations.run_detached,
+            operation="resume.parse",
+            work=lambda session: parse_stored_resume(session, resume_id, ai_provider),
+            session_factory=async_operations.background_session_factory(db),
+        )
+        # The claim settles against the Resume row, not against the parse. That is the honest
+        # result of *this* operation: the file was accepted and stored, and a replay re-reads
+        # the row and sees whatever parse_status it has reached by then.
+        return (
+            ResumeUploadResponse(id=resume_id, parse_status="processing", analysis=None),
+            resume_id,
+        )
 
     try:
         # The fingerprint is a digest of the file, never the file. A resume is the largest body
@@ -195,6 +224,29 @@ def get_ats_check_endpoint(
     if report is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ATS check not found")
     return report
+
+
+@router.get("/{resume_id}/status", response_model=ResumeParseStatusRead)
+def get_parse_status(
+    resume_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ResumeParseStatusRead:
+    """Where a client goes after the upload returns 202.
+
+    Deliberately not rate-limited beyond the app-wide default: this is the endpoint a phone
+    polls every few seconds for up to three minutes, and throttling it would break the very
+    flow it exists to serve. It is a single indexed primary-key read plus the analysis the
+    client was waiting for, and it calls no AI.
+
+    404 for another student's resume, never 403 -- the same rule the rest of this router
+    follows, so the endpoint cannot be used to discover which resume ids exist.
+    """
+    profile = get_or_create_profile(db, current_user)
+    found = read_parse_status(db, profile.id, resume_id)
+    if found is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
+    return found
 
 
 @router.get("/{resume_id}/analysis", response_model=ResumeAnalysisRead)

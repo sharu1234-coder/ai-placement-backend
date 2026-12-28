@@ -271,8 +271,9 @@ class TestResumeUpload:
                 files={"file": ("resume.pdf", pdf, "application/pdf")},
             )
 
-            assert first.status_code == 201, first.text
-            assert second.status_code == 201, second.text
+            # 202, not 201: the upload is accepted and the 98-183s parse is deferred.
+            assert first.status_code == 202, first.text
+            assert second.status_code == 202, second.text
             assert db_session.query(Resume).count() == 1, "one Resume row"
             assert len(calls) == 1, "one AI parse for one logical upload"
             assert second.json()["id"] == first.json()["id"]
