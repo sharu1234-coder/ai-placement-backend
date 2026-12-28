@@ -453,10 +453,19 @@ Thirteen PRs, thirteen CI runs. **Everything that was "unverified by design" is 
 | Android lint, APKs, R8, bundle | android `build` | lint, both debug APKs, release APK (R8/shrinking) and `.aab` all **successful** |
 
 **One run came back `cancelled`, not failed** (backend `feat/m5.3-b4-technology-aliases`, run
-`52329766866`). Investigated: the workflow sets `concurrency: cancel-in-progress: true`, and a
-newer run for the same PR superseded it mid-flight. Its **`test-postgres` job had already
-succeeded**; only the SQLite job was cut short. Re-run `52335820223` covers it. *A cancelled run
-is not a green run — it is a missing result, and it gets chased rather than counted.*
+`52329766866`). Investigated rather than counted: the workflow sets
+`concurrency: cancel-in-progress: true`, and merging #34 into that PR's base recomputed its
+merge ref and fired a newer run at the same second, which superseded it. Its **`test-postgres`
+job had already succeeded**; only the SQLite job was cut short.
+
+**Re-run `52335820223` came back fully green** — `test-postgres` **1881 passed, 2 skipped, 0
+failed** (27m19s) with `alembic check` clean, and `test` **5987 passed, 64 skipped, 0 failed**
+(23m08s), `ruff` and `pip-audit` clean. The counts sit below the top-of-stack figures because
+this branch is earlier in the stack and carries fewer of the cycle's new tests — which is the
+expected shape, not a shortfall.
+
+**So: 13 branches, 13 green runs.** *A cancelled run is not a green run — it is a missing
+result, and it gets chased until it is one.*
 
 ---
 
