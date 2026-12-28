@@ -50,7 +50,7 @@ These stop a release regardless of how much else is DONE.
 | RB-1 | **No production environment exists.** No Render account, service, database, bucket or Cron Job. No live request has ever been made. (`docs/PRODUCTION_DEPLOYMENT.md`) | **BLOCKED** | Owner — needs account creation and a real key |
 | RB-2 | **No job provider is live.** `job_provider` resolves to `"none"`. Adzuna / Careerjet / Jobvetta are all unauthorised. | **BLOCKED** | Owner — paid external services |
 | RB-3 | ~~PostgreSQL behaviour is unverified.~~ **CLEARED 2026-12-28 by CI.** All four M5.3 migrations ran forward, down to base and forward again on **PostgreSQL 17.12**, `alembic check` reported *"No new upgrade operations detected"*, and **1921 passed / 0 failed** against PostgreSQL. The `talviora_test` password is still deliberately not stored and still must not be probed for — CI is the evidence, as designed. | **VERIFIED (CI)** | — |
-| RB-4 | ~~Nothing is pushed.~~ **CLEARED 2026-12-28.** All 13 branches pushed on owner authorisation; 13 PRs open (backend #34–#41, Android #29–#33). Nothing merged, nothing force-pushed, no branch deleted, `master` untouched in both repos. | **CLEARED** | — |
+| RB-4 | ~~Nothing is pushed.~~ **CLEARED 2026-12-28**, then **re-opened and re-closed 2026-12-29.** All 13 branches were pushed and 13 PRs opened; the owner then merged 12 of them, but every PR targeted its *parent branch* and in both repos the one pointing at a development branch merged **first**, so the work flowed up into parents that had already been merged down and **neither development branch received more than the bottom feature**. Nothing was lost. Integration is now carried by exactly two PRs — backend **#41** (retargeted to `professional-presence-intelligence`, 21 commits) and Android **#34** (`career-strategy-intelligence`, 6 commits) — both green and both **awaiting merge authorisation**. | **CLEARED (pushed, green); MERGE PENDING** | Owner — merge authorisation |
 | RB-5 | `warm_speech_models_on_startup` contacts huggingface.co during startup. Unreviewed for a production boot path. | **OPEN** | Engineering |
 
 ---
@@ -78,40 +78,86 @@ These stop a release regardless of how much else is DONE.
 | M5.3-F Role learning reachability | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-f-role-learning-entry` |
 | M5.3-G Full verification | **NOT STARTED** | |
 
-### Open pull requests (pushed 2026-12-28, RB-4 cleared)
+### Pull requests — merged history and the two that carry integration
 
-Pushed on explicit owner authorisation. **Stacked PRs: each targets its parent**, so each
-diff shows only its own work; the bottom of each stack targets the development branch
-(`professional-presence-intelligence` / `career-strategy-intelligence`). **No PR targets
-`master`.** They must merge bottom-up; GitHub re-targets each as its parent merges.
+#### What happened on 2026-12-28, and why it did not integrate
 
-**Four were merged by the owner on 2026-12-28** — backend #34 and #36, Android #29 and #31 —
-while CI was still running. Not merged by engineering; the directive said not to merge and
-nothing here did. Two consequences worth knowing:
+Thirteen stacked PRs were pushed on owner authorisation; **each targeted its parent branch**,
+and only the bottom of each stack targeted a development branch. The owner then merged 12 of
+the 13. A stack merged this way integrates only if it is merged **top-down** — each child into
+its parent, finishing with the bottom one into the development branch. It was not:
 
-* #36 and #31 were merged into their *parent branches* rather than into a development branch,
-  so their content now rides along inside the still-open #35 and #30. Nothing is lost or
-  duplicated — a stacked child merging into its own parent is a no-op for ordering — but #35
-  and #30 are now larger than their original descriptions say.
-* Merging #34 into `professional-presence-intelligence` recomputed #35's merge ref and fired a
-  fresh CI run, which cancelled the older in-flight one. That is the whole explanation of the
-  single `cancelled` result; see *CI verification*.
+| Repo | Into the development branch | Into a parent branch | Order |
+|---|---|---|---|
+| backend | #34 at `16:22:21Z` | #35 at `17:08:38Z` | dev merge came **first** |
+| android | #29 at `16:08:26Z` | #30 at `17:08:53Z` | dev merge came **first** |
 
-| Repo | PR | Branch | Base | Contents |
+So each child's work flowed *up* into a parent that had already been merged *down*. The
+development branches received only `feat/m5.3-b1-weight-version-promotion` and
+`feat/m5.3-d-onboarding-resume-step`; **19 backend and 5 Android feature commits were left on
+branches.** No branch was deleted and every commit stayed reachable, so nothing was lost — but
+nothing after the first feature was integrated either, and the individual PRs being green said
+nothing about that. *A green feature branch is not an integrated feature.*
+
+#### How it was recovered, without rewriting anything
+
+The top branch of each stack turned out to be a **superset** of everything its development
+branch was missing, so one PR replaces six or five re-merges. Verified before acting, not
+after: every branch's distinctive commit present on the head, `git merge-tree --write-tree`
+clean against the development branch, no force-push, no branch deleted, `master` untouched.
+
+| Repo | PR | Head | Base | Carries |
 |---|---|---|---|---|
-| backend | #34 | `feat/m5.3-b1-weight-version-promotion` | `professional-presence-intelligence` | promotion migration, coverage service, report script |
-| backend | #35 | `feat/m5.3-b4-technology-aliases` | #34 | 82 technology-name aliases |
-| backend | #36 | `feat/m5.3-b3-role-curation` | #35 | 25-role curation, HR alias fix, this tracker |
-| backend | #37 | `feat/m5.3-c-learning-plan` | #36 | role learning plan endpoint + service |
-| backend | #38 | `feat/m5.3-async-ai-processing` | #37 | resume parse deferred, `async_operations`, `GET /resumes/{id}/status`, 6 test files moved to the 202 contract |
-| backend | #39 | `feat/m5.3-e-career-execution` | #38 | next-best-action resources + learning-plan projects/blueprints |
-| backend | #40 | `feat/m5.3-pm-resource-coverage` | #39 | Atlassian/Google/Khan resources for Product Manager, allowlist entry, migration `e9b4c2d75a13` |
-| backend | #41 | `feat/m5.3-async-placement-path` | #40 | `POST /placement-path/generate` deferred, `GET /placement-path/status`, 6 test files moved to the 202 contract |
-| android | #29 | `feat/m5.3-d-onboarding-resume-step` | `career-strategy-intelligence` | onboarding step indicator and constants |
-| android | #30 | `feat/m5.3-f-role-learning-entry` | #29 | Profile entry into role learning, then the plan UI |
-| android | #31 | `feat/m5.3-async-resume-ui` | #30 | four-state upload flow + parse polling |
-| android | #32 | `feat/m5.3-e-career-execution-ui` | #31 | NBA resource button, plan projects, practice note |
-| android | #33 | `feat/m5.3-async-placement-path-ui` | #32 | generation polling, restart recovery, the unbounded-loop fix |
+| backend | **#41** | `feat/m5.3-async-placement-path` | `professional-presence-intelligence` | **21 commits**, 41 files, +6342/−204 — the whole M5.3 backend stack |
+| android | **#34** | `feat/m5.3-async-placement-path-ui` | `career-strategy-intelligence` | **6 commits** — the whole M5.3 Android stack |
+
+#41 was **retargeted**, not recreated: its base moved from `feat/m5.3-pm-resource-coverage` to
+the development branch, which turned it from the top leaf of a stack into the single merge that
+lands everything. #34 is new, because all five Android PRs were already merged and none was
+left open to retarget.
+
+**Merge #41 before #34** — see *Cross-repo merge order* below.
+
+#### Merged on 2026-12-28 (all by the owner, `autoMerge=none`)
+
+| Repo | PR | Head | Merged into |
+|---|---|---|---|
+| backend | #34 | `feat/m5.3-b1-weight-version-promotion` | `professional-presence-intelligence` (`8377fbe`) |
+| backend | #35 | `feat/m5.3-b4-technology-aliases` | `feat/m5.3-b1-weight-version-promotion` (`99ef9da`) |
+| backend | #36 | `feat/m5.3-b3-role-curation` | `feat/m5.3-b4-technology-aliases` (`22b8aa7`) |
+| backend | #37 | `feat/m5.3-c-learning-plan` | `feat/m5.3-b3-role-curation` (`058e45a`) |
+| backend | #38 | `feat/m5.3-async-ai-processing` | `feat/m5.3-c-learning-plan` (`a724687`) |
+| backend | #39 | `feat/m5.3-e-career-execution` | `feat/m5.3-async-ai-processing` (`26df315`) |
+| backend | #40 | `feat/m5.3-pm-resource-coverage` | `feat/m5.3-e-career-execution` (`2bdb088`) |
+| android | #29 | `feat/m5.3-d-onboarding-resume-step` | `career-strategy-intelligence` (`bcd5d18`) |
+| android | #30 | `feat/m5.3-f-role-learning-entry` | `feat/m5.3-d-onboarding-resume-step` (`c241544`) |
+| android | #31 | `feat/m5.3-async-resume-ui` | `feat/m5.3-f-role-learning-entry` (`a17093f`) |
+| android | #32 | `feat/m5.3-e-career-execution-ui` | `feat/m5.3-async-resume-ui` (`c547208`) |
+| android | #33 | `feat/m5.3-async-placement-path-ui` | `feat/m5.3-e-career-execution-ui` (`86033f3`) |
+
+Eleven of those twelve merged into a *feature* branch, which is why the merge count and the
+integration state disagree so completely.
+
+#### What the two integration PRs contain
+
+| Work | Where it came from | What it does |
+|---|---|---|
+| B1 | #34 — **already in the development branch** | promotion migration, coverage service, report script |
+| B4 | #35, now in #41 | 82 technology-name aliases |
+| B3 | #36, now in #41 | 25-role curation, HR alias fix, this tracker |
+| C | #37, now in #41 | role learning plan endpoint + service |
+| async-ai | #38, now in #41 | resume parse deferred, `async_operations`, `GET /resumes/{id}/status` |
+| E | #39, now in #41 | next-best-action resources + learning-plan projects/blueprints |
+| pm-resources | #40, now in #41 | Atlassian/Google/Khan resources for Product Manager, allowlist entry, migration `e9b4c2d75a13` |
+| async-placement-path | #41 | `POST /placement-path/generate` deferred, `GET /placement-path/status` |
+| **D-15 fix** | #41 (`cae5919`, new 2026-12-29) | the duplicate-generation race, fixed in the shared engine |
+| **boundary test** | #41 (`fe7a60a`, new 2026-12-29) | AI-call boundary asserted on intervals, not durations |
+| D | #29 — **already in the development branch** | onboarding step indicator and constants |
+| F | #30, now in #34 (android) | Profile entry into role learning, then the plan UI |
+| async-resume-ui | #31, now in #34 | four-state upload flow + parse polling |
+| E-ui | #32, now in #34 | NBA resource button, plan projects, practice note |
+| async-placement-path-ui | #33, now in #34 | generation polling, restart recovery, the unbounded-loop fix |
+| **wire contract** | #34 (`2dec331`, new 2026-12-29) | the generation DTO contract pinned, including the shape it must refuse |
 
 #### Cross-repo merge order — checked, not assumed
 
@@ -119,8 +165,8 @@ The two async changes are **not** equally version-tolerant, and the difference d
 
 | Pair | Safe app-first? | Why |
 |---|---|---|
-| Android #30/#31 ↔ backend #38 (resume) | **Yes, either order** | The response body is field-identical on both sides (`{id, parse_status, analysis?}`); only the status code and the *value* of `parse_status` changed. The app polls **only** when told `processing` (`ResumeUploadViewModel.kt:145`), so against the older backend it reads the finished analysis straight out of the upload reply and never calls `/status`. |
-| Android #33 ↔ backend #41 (placement path) | **No — breaks** | The dev branch returns `201 PlacementPathRead`; the app expects `PlacementPathGenerationStatusDto {state, detail, path_id?}` with `state` and `detail` **non-nullable, no defaults**. Merging the app first throws `MissingFieldException` on every Generate tap, during deserialization, before any branching. |
+| Android #34 ↔ backend #41 (resume part) | **Yes, either order** | The response body is field-identical on both sides (`{id, parse_status, analysis?}`); only the status code and the *value* of `parse_status` changed. The app polls **only** when told `processing` (`ResumeUploadViewModel.kt:145`), so against the older backend it reads the finished analysis straight out of the upload reply and never calls `/status`. |
+| Android #34 ↔ backend #41 (placement path) | **No — breaks** | The dev branch returns `201 PlacementPathRead`; the app expects `PlacementPathGenerationStatusDto {state, detail, path_id?}` with `state` and `detail` **non-nullable, no defaults**. Merging the app first throws `MissingFieldException` on every Generate tap, during deserialization, before any branching. |
 
 **This corrects an earlier claim in PR #31's own description**, which said merging it before the
 backend would leave the app polling a missing endpoint. It would not. The lesson is the
@@ -380,8 +426,9 @@ never ran.
 | — | Roadmap / Placement Path naming collision | OPEN |
 | — | Raw `Sign up failed (429)` copy | OPEN |
 | — | Dev `app.db` stranded at revision `63db6bbd0fc1` (pre-M5.1) | OPEN — dev convenience only |
-| **D-15** | **A concurrent duplicate that arrives just after the winner settles buys a second generation.** `run_business_once` decides "concurrent duplicate" vs "new deliberate request" from `waited` — whether *this* request ever saw the claim in flight. With `on_settled=REGENERATE` (which placement path uses, `placement_path_service.py:285`), a request that reads the row microseconds **after** the winner's settle has `waited == False`, so `existing.status == "succeeded" and (on_settled == REPLAY or waited)` is false, it falls to the final `else`, `_reclaim`s and **runs the model again**. The request was in flight the whole time — it holds a request claim minted before the settle — but `waited` cannot see that, which is exactly the limit its own docstring denies ("no amount of looking at the row can substitute for it"). The engine's own comment names the cost: *"a duplicate buys a second 163-second generation."* **This cycle's async move is what made it reachable:** generation used to run inside the request, holding the claim `claimed` for the full ~163s, so every straggler saw it in flight and set `waited`. Deferred, the `claimed → succeeded` transition can finish in milliseconds. | **OPEN — not fixed, test not weakened.** Caught by CI as `test_concurrent_generations_produce_one_path_and_one_generation[5]`, `assert (2, 1) == (1, 1)`. Intermittent by nature: green on PostgreSQL and on 2 of 3 SQLite runs of the same code. The `[2]` case passes and only `[5]` failed, which fits — more racers, more chance of a straggler. A fix means changing shared `idempotency` semantics (comparing the request claim's `created_at` against the business claim's settle time, rather than trusting `waited`), which affects every operation that uses the engine, so it is **left for a decision rather than patched quietly**. |
+| **D-15** | **A concurrent duplicate that arrives just after the winner settles bought a second generation.** `run_business_once` decided "concurrent duplicate" vs "new deliberate request" from `waited` alone — whether *this* request ever saw the claim in flight — and the module's own note said outright that *"a request that finds the claim already settled never overlapped anything"*. It can have: a duplicate whose first read lands microseconds **after** the winner's settle observes nothing to wait for, yet it was inside the engine the whole time, holding a request claim minted before the settle. Under `on_settled=REGENERATE` it fell to the final `else`, `_reclaim`ed and **ran the model again** — ~163 seconds of inference for one tap of Generate. **The async move is what made it reachable:** generation used to run inside the request, holding the claim `claimed` for the full ~163s so every straggler saw it in flight; deferred, `claimed → succeeded` can finish in milliseconds. | **FIXED 2026-12-29** (`cae5919`, backend #41). **Reproduced deterministically before being fixed** — the CI failure was intermittent (2 of 4 SQLite runs, never on PostgreSQL), which is the profile of a test that reaches the branch by luck, so `ClaimReadGate` now holds the duplicate's first claim read until the owner has settled and the ordering is enforced rather than hoped for. It fails reliably without the fix. **The fix compares instants, not a window:** a claim whose `completed_at` is at or after this request's `started_at` was still running when the request arrived. No duration to tune, no new state (`settle` already writes `completed_at`), no new lock, and the Phase 19 AI-call boundary untouched. `waited` stays — it is still the only proof of overlap with a generation that has **not** settled. Verified: 91 idempotency tests, 83 concurrency/async tests, the placement-path concurrency suite 5×, and **1922 passed / 0 failed on PostgreSQL 17** in run `52363820321` (the new test is in the `test-postgres` selection; the count rose by exactly +1). `test_a_request_arriving_after_settlement_regenerates` — the opposite behaviour a careless fix breaks — still passes. Not skipped, xfailed, weakened or deleted. |
 | — | **The roadmap screen looped without end when a generation was reported finished with no path to show.** `load()` asked `resumeOrOfferGeneration()` whenever there was no current path; that asked `load()` back whenever the status said `completed`. Each turn launched a coroutine instead of recursing, so no `StackOverflowError` ended it and nothing in it ever waited — a hot phone and a flat battery behind a screen that looks like it is loading. | **FIXED** (M5.3, local) — introduced and found in this cycle |
+| — | **The AI-call boundary test asserted a duration where it meant an overlap.** `test_no_transaction_outlives_the_ai_call_it_used_to_contain` ended with `assert longest < delay_ms` — if nothing spans a 400ms call, nothing should last 400ms either. That inference holds one way only: it asked whether any transaction was *as long as* the call when the invariant is whether any transaction *overlapped* it, and on a loaded runner a write phase running entirely **after** the call can outlast it without touching the boundary. CI reported `assert 415.3 < 400.0` on a commit whose only change from two green runs was a line of documentation, with `probe.open_at_ai` **empty in that same run** — the invariant held and the proxy failed. | **FIXED 2026-12-29** (`fe7a60a`, backend #41). The threshold is **gone, not raised**: the probe records endpoints and the test asserts that no transaction interval intersects an AI call window. Strictly stronger — anything that genuinely contained a call must overlap it — plus a non-vacuity guard so the test cannot pass by the provider never being called. Locally the same figure is 14.3ms. |
 | — | 7 Windows-only Android DataStore test flakes (`PendingOperationStoreTest` ×3, `CareerPathGenerationLifecycleTest` ×4). Green on Linux CI. | **WON'T FIX** — environment, not product |
 
 ---
@@ -468,6 +515,38 @@ expected shape, not a shortfall.
 **So: 13 branches, 13 green runs.** *A cancelled run is not a green run — it is a missing
 result, and it gets chased until it is one.*
 
+**What those 13 runs did and did not prove.** Each tested a branch against **its own parent**,
+which is what a stacked PR's merge ref is. None of them tested the whole stack against a
+development branch, because no PR pointed at one above the bottom of the stack. They were
+honest evidence about features and silent about integration — which is exactly the gap the
+2026-12-28 merges then fell into. *A green feature branch is not an integrated feature.*
+
+### CI verification — 2026-12-29, the first evidence for the **integrated** stack
+
+Run `52363820321` (backend #41) is the first CI run of all 21 M5.3 backend commits merged
+against `professional-presence-intelligence`, and run `52364200528` (Android #34) the first of
+all 6 Android commits against `career-strategy-intelligence`. Both **green**.
+
+| Check | Where | Result |
+|---|---|---|
+| Backend SQLite suite | `52363820321` → `test` | **6120 passed, 64 skipped, 0 failed** (31m19s) |
+| **PostgreSQL integration + concurrency** | `52363820321` → `test-postgres` | **1922 passed, 2 skipped, 0 failed** (36m27s) on **PostgreSQL 17** |
+| **M5.3 migrations on PostgreSQL** | `52363820321` → `test-postgres` | forward, **down to base**, forward again — again, on the integrated stack |
+| `alembic check` | `52363820321` → `test-postgres` | **"No new upgrade operations detected."** |
+| Backend lint + security audit | `52363820321` → `test` | `ruff`: **All checks passed**; `pip-audit`: **No known vulnerabilities found** |
+| **The D-15 regression test on PostgreSQL** | `52363820321` → `test-postgres` | counts rose **6119 → 6120** and **1921 → 1922**, exactly +1 in each — the one test added. `test_business_claim.py` is in the PostgreSQL selection, so the race fix is verified against a real row-locking database, not only SQLite. |
+| Android unit tests, both flavors | `52364200528` → `build` | **BUILD SUCCESSFUL** — `testDevDebugUnitTest`, `testProdDebugUnitTest` and `lintDevDebug` all ran |
+| **Android instrumentation on an emulator** | `52364200528` → `instrumentation` | **BUILD SUCCESSFUL** — `connectedDevDebugAndroidTest` on a booted API 36 AVD |
+| **The 7 Windows flakes on Linux** | `52364200528` | **zero failures.** Preserved in the code, unweakened. |
+
+**Local Android, for completeness** (2026-12-29): `testDevDebugUnitTest` **1921 tests / 7
+failures**, `testProdDebugUnitTest` **1921 tests / 7 failures** — the same 7 names in each
+flavor, the known Windows-only set, and nothing else. `PlacementPathGenerationWireTest`: **5
+tests, 0 failures in both flavors.** Read from the JUnit XML rather than from Gradle's exit
+code, which is 1 purely because of those 7. *Gradle stops the task graph on first failure, so
+the first pass never ran the prod flavor or lint at all — `--continue` is what made that
+evidence exist rather than be assumed.*
+
 ---
 
 ## Standing constraints
@@ -492,11 +571,12 @@ Not preferences. Violating any of these invalidates the work.
 
 ## Next recommended action
 
-1. ~~Push authorisation for the local branches.~~ **Done 2026-12-28** — 13 branches pushed, 13
-   PRs open, CI green on all. The four migrations and two reworked concurrency contracts have
-   now run against PostgreSQL 17.12, forward and backward. **Review and merge the two stacks
-   bottom-up** is what replaces this item; merging out of order collapses the Alembic history
-   and lands the app's 202 handling before the endpoint that returns 202.
+1. ~~Push authorisation.~~ ~~Review and merge the two stacks bottom-up.~~ **Superseded
+   2026-12-29.** The stacks no longer exist to merge bottom-up: 12 of the 13 PRs were merged
+   into feature branches, which integrated almost nothing. What replaces this item is a single
+   decision: **merge backend #41, then Android #34.** Both are green on the integrated diff,
+   both are `MERGEABLE`, and in that order. They are the only two PRs between M5.3 and the
+   development branches, and **neither may be merged without authorisation.**
 2. **Review the `HOST_ALLOWLIST` addition** (`www.atlassian.com`). That module's own rule makes
    adding a publisher a reviewed change, and this one was made by an agent.
 3. **Authorise resource authoring** for Aptitude (9 roles, zero resources — the widest remaining
@@ -504,9 +584,11 @@ Not preferences. Violating any of these invalidates the work.
    nothing free and first-party exists at this catalogue's bar, so clearing it needs a human
    either supplying a source or accepting a paid one as a policy change. Inventing URLs is
    forbidden, so no agent can clear it.
-4. **Run the generation flows on a real device.** Both new polling loops are unit-tested with a
-   virtual clock and compiled for instrumentation, but no emulator has executed them, so nothing
-   has yet watched a real three-minute wait on a real screen.
+4. **Run the generation flows on a real device.** The emulator job *does* execute
+   `connectedDevDebugAndroidTest` — an earlier version of this item claimed it only compiled
+   them, which was wrong and is corrected above. What remains untested is a **physical phone**:
+   nothing has watched a real three-minute wait on real hardware, and battery and thermal
+   behaviour of both polling loops is still unobserved. The emulator is not a phone.
 5. **Vocabulary expansion** for one deliberately-uncurated group — mobile (5 roles) is the
    best candidate, since Android/iOS/Flutter/React Native skills are assessable under the
    existing `technical` and `coding` types, unlike the Core Engineering domain skills.
