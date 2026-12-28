@@ -29,7 +29,9 @@ tracker starts lying:
   `career-strategy-intelligence`).
 - **LOCAL** — committed to a feature branch and **not pushed**. No CI has seen it, which means
   no PostgreSQL run and no Linux Android run. A LOCAL item can be VERIFIED locally and still
-  carry real unverified risk; RB-3 and RB-4 are exactly that risk.
+  carry real unverified risk; RB-3 and RB-4 were exactly that risk until 2026-12-28.
+- **PR OPEN** — pushed, CI green, awaiting review and merge. Everything M5.3 is now here.
+  CI-green is stronger evidence than LOCAL, and still not MERGED.
 
 Two rules this file exists to enforce:
 
@@ -47,8 +49,8 @@ These stop a release regardless of how much else is DONE.
 |---|---|---|---|
 | RB-1 | **No production environment exists.** No Render account, service, database, bucket or Cron Job. No live request has ever been made. (`docs/PRODUCTION_DEPLOYMENT.md`) | **BLOCKED** | Owner — needs account creation and a real key |
 | RB-2 | **No job provider is live.** `job_provider` resolves to `"none"`. Adzuna / Careerjet / Jobvetta are all unauthorised. | **BLOCKED** | Owner — paid external services |
-| RB-3 | **PostgreSQL behaviour is unverified locally.** The `talviora_test` password is deliberately not stored and must not be probed for. Postgres paths are exercised in CI only. | **BLOCKED (by design)** | Owner — or accept CI as the sole evidence |
-| RB-4 | **Nothing is pushed.** Eleven finished feature branches (7 backend, 4 Android) are local-only; no CI run and no PR exists for any M5.3 work. This is also what makes RB-3 unresolvable: the PostgreSQL migration and integration runs the directive asks for happen in CI, and CI needs a push. | **BLOCKED** | Owner — push authorisation |
+| RB-3 | ~~PostgreSQL behaviour is unverified.~~ **CLEARED 2026-12-28 by CI.** All four M5.3 migrations ran forward, down to base and forward again on **PostgreSQL 17.12**, `alembic check` reported *"No new upgrade operations detected"*, and **1921 passed / 0 failed** against PostgreSQL. The `talviora_test` password is still deliberately not stored and still must not be probed for — CI is the evidence, as designed. | **VERIFIED (CI)** | — |
+| RB-4 | ~~Nothing is pushed.~~ **CLEARED 2026-12-28.** All 13 branches pushed on owner authorisation; 13 PRs open (backend #34–#41, Android #29–#33). Nothing merged, nothing force-pushed, no branch deleted, `master` untouched in both repos. | **CLEARED** | — |
 | RB-5 | `warm_speech_models_on_startup` contacts huggingface.co during startup. Unreviewed for a production boot path. | **OPEN** | Engineering |
 
 ---
@@ -76,23 +78,55 @@ These stop a release regardless of how much else is DONE.
 | M5.3-F Role learning reachability | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-f-role-learning-entry` |
 | M5.3-G Full verification | **NOT STARTED** | |
 
-### Local branches awaiting push authorisation (RB-4)
+### Open pull requests (pushed 2026-12-28, RB-4 cleared)
 
-| Repo | Branch | Contents |
+Pushed on explicit owner authorisation. **Stacked PRs: each targets its parent**, so each
+diff shows only its own work; the bottom of each stack targets the development branch
+(`professional-presence-intelligence` / `career-strategy-intelligence`). **No PR targets
+`master`.** They must merge bottom-up; GitHub re-targets each as its parent merges.
+
+**Four were merged by the owner on 2026-12-28** — backend #34 and #36, Android #29 and #31 —
+while CI was still running. Not merged by engineering; the directive said not to merge and
+nothing here did. Two consequences worth knowing:
+
+* #36 and #31 were merged into their *parent branches* rather than into a development branch,
+  so their content now rides along inside the still-open #35 and #30. Nothing is lost or
+  duplicated — a stacked child merging into its own parent is a no-op for ordering — but #35
+  and #30 are now larger than their original descriptions say.
+* Merging #34 into `professional-presence-intelligence` recomputed #35's merge ref and fired a
+  fresh CI run, which cancelled the older in-flight one. That is the whole explanation of the
+  single `cancelled` result; see *CI verification*.
+
+| Repo | PR | Branch | Base | Contents |
+|---|---|---|---|---|
+| backend | #34 | `feat/m5.3-b1-weight-version-promotion` | `professional-presence-intelligence` | promotion migration, coverage service, report script |
+| backend | #35 | `feat/m5.3-b4-technology-aliases` | #34 | 82 technology-name aliases |
+| backend | #36 | `feat/m5.3-b3-role-curation` | #35 | 25-role curation, HR alias fix, this tracker |
+| backend | #37 | `feat/m5.3-c-learning-plan` | #36 | role learning plan endpoint + service |
+| backend | #38 | `feat/m5.3-async-ai-processing` | #37 | resume parse deferred, `async_operations`, `GET /resumes/{id}/status`, 6 test files moved to the 202 contract |
+| backend | #39 | `feat/m5.3-e-career-execution` | #38 | next-best-action resources + learning-plan projects/blueprints |
+| backend | #40 | `feat/m5.3-pm-resource-coverage` | #39 | Atlassian/Google/Khan resources for Product Manager, allowlist entry, migration `e9b4c2d75a13` |
+| backend | #41 | `feat/m5.3-async-placement-path` | #40 | `POST /placement-path/generate` deferred, `GET /placement-path/status`, 6 test files moved to the 202 contract |
+| android | #29 | `feat/m5.3-d-onboarding-resume-step` | `career-strategy-intelligence` | onboarding step indicator and constants |
+| android | #30 | `feat/m5.3-f-role-learning-entry` | #29 | Profile entry into role learning, then the plan UI |
+| android | #31 | `feat/m5.3-async-resume-ui` | #30 | four-state upload flow + parse polling |
+| android | #32 | `feat/m5.3-e-career-execution-ui` | #31 | NBA resource button, plan projects, practice note |
+| android | #33 | `feat/m5.3-async-placement-path-ui` | #32 | generation polling, restart recovery, the unbounded-loop fix |
+
+#### Cross-repo merge order — checked, not assumed
+
+The two async changes are **not** equally version-tolerant, and the difference decides the order.
+
+| Pair | Safe app-first? | Why |
 |---|---|---|
-| backend | `feat/m5.3-b1-weight-version-promotion` | promotion migration, coverage service, report script |
-| backend | `feat/m5.3-b4-technology-aliases` | 82 technology-name aliases (stacked on B1) |
-| backend | `feat/m5.3-b3-role-curation` | 25-role curation, HR alias fix, this tracker (stacked on B4) |
-| backend | `feat/m5.3-c-learning-plan` | role learning plan endpoint + service (stacked on B3) |
-| backend | `feat/m5.3-async-ai-processing` | resume parse deferred, `async_operations`, `GET /resumes/{id}/status`, 6 test files moved to the 202 contract (stacked on C) |
-| backend | `feat/m5.3-e-career-execution` | next-best-action resources + learning-plan projects/blueprints (stacked on async-ai) |
-| backend | `feat/m5.3-pm-resource-coverage` | Atlassian/Google/Khan resources for Product Manager, allowlist entry, migration `e9b4c2d75a13` (stacked on E) |
-| backend | `feat/m5.3-async-placement-path` | `POST /placement-path/generate` deferred, `GET /placement-path/status`, 6 test files moved to the 202 contract (stacked on pm-resource-coverage) |
-| android | `feat/m5.3-d-onboarding-resume-step` | onboarding step indicator and constants |
-| android | `feat/m5.3-f-role-learning-entry` | Profile entry into role learning, then the plan UI |
-| android | `feat/m5.3-async-resume-ui` | four-state upload flow + parse polling (stacked on F) |
-| android | `feat/m5.3-e-career-execution-ui` | NBA resource button, plan projects, practice note (stacked on async-resume-ui) |
-| android | `feat/m5.3-async-placement-path-ui` | generation polling and restart recovery (stacked on E-ui) |
+| Android #30/#31 ↔ backend #38 (resume) | **Yes, either order** | The response body is field-identical on both sides (`{id, parse_status, analysis?}`); only the status code and the *value* of `parse_status` changed. The app polls **only** when told `processing` (`ResumeUploadViewModel.kt:145`), so against the older backend it reads the finished analysis straight out of the upload reply and never calls `/status`. |
+| Android #33 ↔ backend #41 (placement path) | **No — breaks** | The dev branch returns `201 PlacementPathRead`; the app expects `PlacementPathGenerationStatusDto {state, detail, path_id?}` with `state` and `detail` **non-nullable, no defaults**. Merging the app first throws `MissingFieldException` on every Generate tap, during deserialization, before any branching. |
+
+**This corrects an earlier claim in PR #31's own description**, which said merging it before the
+backend would leave the app polling a missing endpoint. It would not. The lesson is the
+distinction itself: *changing a status code is compatible; replacing the response body is not.*
+The resume change kept its body and survives either order; the placement-path change replaced
+its body and pins the order. Worth asking of every future async conversion.
 
 The backend branches are **stacked, not parallel**. Alembic history is linear: two sibling
 branches each claiming the same `down_revision` produce two heads and collide on merge.
@@ -118,16 +152,17 @@ route to coverage is curation — which is what B3 does.
 
 ## M5.3-C — Learning intelligence (feature detail)
 
-**Status: IMPLEMENTED · LOCAL.** Not VERIFIED, for one reason only: no CI run, so no
-PostgreSQL and no Linux Android (RB-3, RB-4).
+**Status: IMPLEMENTED · PR OPEN (#37 backend, #30 Android) · CI green.** The reason it was not
+VERIFIED — no CI run, so no PostgreSQL and no Linux Android — no longer holds as of
+2026-12-28. What remains is review and merge, not evidence.
 
 | Aspect | State |
 |---|---|
 | Backend | `GET /learning/roles/{role_id}/plan`, `app/services/learning_plan.py`. Composes four existing sources; adds no engine, no table, no migration, and makes no AI call. |
 | Android | Role scope reads the plan instead of the flat list. Requirement groups, band pills with words, next-action card. Reachable from Profile → "See learning for this role" (M5.3-F). |
 | Tests | 35 backend unit + 10 backend API + 6 Android view-model + 7 Android label. All pass; backend pytest exit 0. |
-| Known limitations | Product Manager (30) is measurable but has **zero** resources — all four of its skills are soft/case-study skills the catalogue never covered. 29 roles stay deliberately uncurated. No PostgreSQL run. |
-| Remaining blockers | RB-3, RB-4. Neither is engineering-clearable. |
+| Known limitations | Product Manager (30) had **zero** resources; three of its four skills are now covered (#40), `case_studies` deliberately still empty. 29 roles stay deliberately uncurated. |
+| Remaining blockers | None that are engineering-clearable. Needs review and merge. |
 
 What the directive asked for, against what exists:
 
@@ -317,9 +352,16 @@ never ran.
   already finished. That the response is *composed* without the result is assertable and is
   asserted; that it is *sent* earlier is a property of the ASGI server. Measuring it with a
   stopwatch against an inline task would be theatre.
-* **No PostgreSQL run** (RB-3) and **no CI run** (RB-4).
-* **No emulator run.** Instrumentation tests are compiled (`assembleDevDebugAndroidTest`), not
-  executed.
+* ~~No PostgreSQL run (RB-3) and no CI run (RB-4).~~ **Both covered on 2026-12-28** — see
+  *CI verification* below.
+* ~~No emulator run.~~ **Covered on 2026-12-28.** Android CI has an `instrumentation` job that
+  enables KVM, installs the API 36 system image, creates and boots an AVD, and runs
+  `connectedDevDebugAndroidTest`. It passed on all five Android PRs. The earlier note was
+  written from the local build, where only `compileDevDebugAndroidTestKotlin` ran; it was wrong
+  about CI, which does execute them.
+* **Still not covered: a real device.** The emulator is not a phone. Nobody has watched a real
+  three-minute generation on real hardware, and the battery and thermal behaviour of the
+  polling loops is still unobserved.
 
 ---
 
@@ -395,6 +437,27 @@ which is how the baseline is held honest rather than asserted.
 A count that moves by more than the tests added is a regression, not a flake. Check the identity
 list, not just the total.
 
+### CI verification — 2026-12-28, the first CI evidence for any M5.3 work
+
+Thirteen PRs, thirteen CI runs. **Everything that was "unverified by design" is now verified.**
+
+| Check | Where | Result |
+|---|---|---|
+| **M5.3 migrations on PostgreSQL** | backend `test-postgres`, all 8 PRs | **success on all 8.** `b7c2f9e41d83` → `c8e3a05b16f4` → `d4f6a92b7c18` → `e9b4c2d75a13` ran forward, **all the way down to base** (66 downgrade steps), then **forward again**. Reversibility proven, not asserted. |
+| `alembic check` | backend `test-postgres` | **"No new upgrade operations detected."** Models and migrations agree — no drift. |
+| **PostgreSQL integration + concurrency** | `pytest tests/api tests/unit/test_business_claim.py tests/unit/test_job_application_reminder_concurrency.py` | **1921 passed, 2 skipped, 0 failed** (30m35s) on **PostgreSQL 17.12**. The claim-concurrency tests had never run against a real row-locking database anywhere before this. |
+| Backend SQLite suite | backend `test` | **6119 passed, 64 skipped, 0 failed** (34m39s) |
+| Backend lint + audit | backend `test` | `ruff`: **All checks passed**; `pip-audit`: **No known vulnerabilities found** |
+| Android unit, both flavors | android `build` | **BUILD SUCCESSFUL** — and **the 7 Windows flakes did not fail on Linux**, confirming they are environment-specific. They were preserved in the code, not weakened, skipped or deleted. |
+| **Android instrumentation on an emulator** | android `instrumentation` | **BUILD SUCCESSFUL in 9m33s** — `connectedDevDebugAndroidTest` on a booted API 36 AVD, all 5 PRs |
+| Android lint, APKs, R8, bundle | android `build` | lint, both debug APKs, release APK (R8/shrinking) and `.aab` all **successful** |
+
+**One run came back `cancelled`, not failed** (backend `feat/m5.3-b4-technology-aliases`, run
+`52329766866`). Investigated: the workflow sets `concurrency: cancel-in-progress: true`, and a
+newer run for the same PR superseded it mid-flight. Its **`test-postgres` job had already
+succeeded**; only the SQLite job was cut short. Re-run `52335820223` covers it. *A cancelled run
+is not a green run — it is a missing result, and it gets chased rather than counted.*
+
 ---
 
 ## Standing constraints
@@ -419,11 +482,11 @@ Not preferences. Violating any of these invalidates the work.
 
 ## Next recommended action
 
-1. **Push authorisation** for the eleven local branches — none has been through CI, and CI is
-   the only place PostgreSQL and the Android flakes are tested honestly (clears RB-4, and is the
-   only thing standing between every IMPLEMENTED item and VERIFIED). This is now the single
-   biggest item on the list by some distance: four migrations and two reworked concurrency
-   contracts have never run against PostgreSQL.
+1. ~~Push authorisation for the local branches.~~ **Done 2026-12-28** — 13 branches pushed, 13
+   PRs open, CI green on all. The four migrations and two reworked concurrency contracts have
+   now run against PostgreSQL 17.12, forward and backward. **Review and merge the two stacks
+   bottom-up** is what replaces this item; merging out of order collapses the Alembic history
+   and lands the app's 202 handling before the endpoint that returns 202.
 2. **Review the `HOST_ALLOWLIST` addition** (`www.atlassian.com`). That module's own rule makes
    adding a publisher a reviewed change, and this one was made by an agent.
 3. **Authorise resource authoring** for Aptitude (9 roles, zero resources — the widest remaining
