@@ -202,6 +202,62 @@ behind `--confirm-outbound-requests` plus `--apply`.
 
 ---
 
+## Async AI processing — investigation result (§6)
+
+**Status: NOT STARTED (implementation). Investigation VERIFIED by grep, 2026-12-28.**
+
+§6 asks to investigate the existing background-processing architecture *before* selecting an
+implementation, and not to introduce unnecessary infrastructure. The investigation's answer is
+that **almost all of the machinery already exists** and is already in production use for one
+feature. Nothing needs to be invented; two endpoints need to be moved onto the existing pattern.
+
+### What already exists
+
+| Piece §6 asks for | Where it already is |
+|---|---|
+| Background execution | `fastapi.BackgroundTasks`, already used by `app/api/career_path.py` |
+| Processing states | `Resume.parse_status` — `pending` / `processing` / `completed` / `failed`, already written by `resume_service.py:298` and `:374` |
+| Duplicate request prevention | `app/services/idempotency.py` — `OperationClaim`, key normalisation, fingerprinting, `OperationInProgressError` |
+| Progress polling target | `GET /resumes/me/latest` already returns `parse_status`; `GET /resumes/{id}/analysis` already exists |
+| Client-side pending state across restart | `PendingOperationStore` (Android) — operation id, requested role, `started_at`, deadline, corruption-tolerant |
+| Timeout / deadline / recovery semantics | `CareerPathGenerationLifecycle` (Android) — one final check past the deadline, and an expired outcome reported as **unconfirmed, never as a failure** |
+
+### What is actually missing
+
+Exactly two endpoints still do their AI work inside the request:
+
+| Endpoint | Measured | BackgroundTasks? |
+|---|---|---|
+| `POST /resumes` | ~130 s | **No** (`grep -c BackgroundTasks app/api/resumes.py` → 0) |
+| `POST /placement-path/generate` | ~202 s | **No** (same, 0) |
+
+`Resume` already has the status column these would need; `PlacementPath` does not and would
+need one.
+
+### Recommended implementation — no new infrastructure
+
+1. Move the AI work in both endpoints into `BackgroundTasks`, exactly as `career_path.py` does.
+   Return 202 with the existing status field rather than blocking.
+2. Add a status column to `PlacementPath` mirroring `Resume.parse_status`. Do **not** add a
+   second status vocabulary.
+3. Poll the existing read endpoints. Do not add a parallel "jobs" resource.
+4. Reuse `idempotency.py` for duplicate-submit protection — it already raises
+   `OperationInProgressError`, which is the exact case.
+5. On Android, generalise `PendingOperationStore` beyond its current career-path keys and reuse
+   `CareerPathGenerationLifecycle`'s rules verbatim, including "unconfirmed, never a failure".
+
+**No queue, no broker, no worker process, no Celery, no Redis.** Those would be the
+"unnecessary infrastructure" §6 names, and the single-process FastAPI deployment this project
+targets does not need them for two endpoints.
+
+**One caveat to settle before implementing.** `BackgroundTasks` runs in the same process as the
+web server, so a restart mid-task loses the task. The client already tolerates exactly this —
+`CareerPathGenerationLifecycle` reports an expired operation as unconfirmed rather than failed —
+so the behaviour is defined, but it should be a stated product decision rather than an accident
+of the implementation.
+
+---
+
 ## Known defects
 
 | ID | Defect | Status |
