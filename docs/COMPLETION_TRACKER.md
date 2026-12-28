@@ -71,7 +71,7 @@ These stop a release regardless of how much else is DONE.
 | M5.3-C Learning pathway intelligence | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-c-learning-plan` + android `feat/m5.3-f-role-learning-entry` — see detail below |
 | M5.3-D First-run onboarding | **IMPLEMENTED** · LOCAL | UX landed; the async half landed 2026-12-28 — onboarding no longer blocks on the ~163s generation |
 | M5.3-E Career execution intelligence | **IMPLEMENTED** · LOCAL | branches `feat/m5.3-e-career-execution` + android `feat/m5.3-e-career-execution-ui`. No new task table and no second Career Strategy engine |
-| M5.3 Async AI processing | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-async-ai-processing` + android `feat/m5.3-async-resume-ui`, `feat/m5.3-async-placement-path-ui` — see §Async below |
+| M5.3 Async AI processing | **IMPLEMENTED** · LOCAL | branches `feat/m5.3-async-ai-processing`, `feat/m5.3-async-placement-path` + android `feat/m5.3-async-resume-ui`, `feat/m5.3-async-placement-path-ui` — see §Async below |
 | M5.3 Product Manager resource coverage | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-pm-resource-coverage`. 3 of role 30's 4 skills now covered; case studies deliberately still empty |
 | M5.3-F Role learning reachability | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-f-role-learning-entry` |
 | M5.3-G Full verification | **NOT STARTED** | |
@@ -85,8 +85,9 @@ These stop a release regardless of how much else is DONE.
 | backend | `feat/m5.3-b3-role-curation` | 25-role curation, HR alias fix, this tracker (stacked on B4) |
 | backend | `feat/m5.3-c-learning-plan` | role learning plan endpoint + service (stacked on B3) |
 | backend | `feat/m5.3-async-ai-processing` | resume parse deferred, `async_operations`, `GET /resumes/{id}/status`, 6 test files moved to the 202 contract (stacked on C) |
-| backend | `feat/m5.3-e-career-execution` | next-best-action resources + learning-plan projects/blueprints (stacked on async) |
+| backend | `feat/m5.3-e-career-execution` | next-best-action resources + learning-plan projects/blueprints (stacked on async-ai) |
 | backend | `feat/m5.3-pm-resource-coverage` | Atlassian/Google/Khan resources for Product Manager, allowlist entry, migration `e9b4c2d75a13` (stacked on E) |
+| backend | `feat/m5.3-async-placement-path` | `POST /placement-path/generate` deferred, `GET /placement-path/status`, 6 test files moved to the 202 contract (stacked on pm-resource-coverage) |
 | android | `feat/m5.3-d-onboarding-resume-step` | onboarding step indicator and constants |
 | android | `feat/m5.3-f-role-learning-entry` | Profile entry into role learning, then the plan UI |
 | android | `feat/m5.3-async-resume-ui` | four-state upload flow + parse polling (stacked on F) |
@@ -95,9 +96,10 @@ These stop a release regardless of how much else is DONE.
 
 The backend branches are **stacked, not parallel**. Alembic history is linear: two sibling
 branches each claiming the same `down_revision` produce two heads and collide on merge.
-Review them in order **B1 → B4 → B3 → C → async → E → pm-resource-coverage**. Only B1, B4, B3
-and pm-resource-coverage carry migrations; C, async and E add none. `alembic heads` reports a
-single head, `e9b4c2d75a13`.
+Review them in order **B1 → B4 → B3 → C → async-ai → E → pm-resource-coverage →
+async-placement-path**. Only B1, B4, B3 and pm-resource-coverage carry migrations; C,
+async-ai, E and async-placement-path add none. `alembic heads` reports a single head,
+`e9b4c2d75a13`.
 
 The Android branches are likewise stacked: **D and F are independent of each other**, then
 F → async-resume-ui → E-ui → async-placement-path-ui.
