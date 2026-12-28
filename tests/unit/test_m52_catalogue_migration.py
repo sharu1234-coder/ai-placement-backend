@@ -28,6 +28,15 @@ from tests import db_safety
 #: that, and it was right to fail this one.
 _TEST_DATABASE_URL = db_safety.resolve_test_database_url()
 
+#: This file tests one revision, so it names it rather than tracking `head`. The downgrade
+#: tests below used the relative form `-1`, which means "undo the newest revision" and only
+#: meant "undo the catalogue" while the catalogue happened to be newest. M5.3 added two
+#: revisions above it, at which point `-1` started undoing an unrelated one and
+#: `test_downgrade_removes_everything_it_added` failed looking for tables that were never
+#: dropped. Naming both ends makes the tests say what they mean.
+_BEFORE_CATALOGUE = "f619bf75ab86"
+_CATALOGUE_REVISION = "a7d1e4b96c25"
+
 
 @pytest.fixture()
 def migration_target(tmp_path, monkeypatch):
@@ -92,7 +101,7 @@ def _tables(url: str):
 
 @pytest.fixture()
 def upgraded(migration_target):
-    command.upgrade(_alembic_config(), "head")
+    command.upgrade(_alembic_config(), _CATALOGUE_REVISION)
     return migration_target
 
 
@@ -171,7 +180,7 @@ class TestSchema:
         assert referenced == {"student_profiles", "learning_resources", "roadmap_tasks"}
 
     def test_downgrade_removes_everything_it_added(self, upgraded):
-        command.downgrade(_alembic_config(), "-1")
+        command.downgrade(_alembic_config(), _BEFORE_CATALOGUE)
 
         tables = _tables(upgraded)
         assert "learning_resources" not in tables
@@ -182,8 +191,8 @@ class TestSchema:
     def test_upgrade_downgrade_upgrade_restores_the_same_catalogue(self, upgraded):
         before = _scalar(upgraded, "SELECT COUNT(*) FROM learning_resources")
 
-        command.downgrade(_alembic_config(), "-1")
-        command.upgrade(_alembic_config(), "head")
+        command.downgrade(_alembic_config(), _BEFORE_CATALOGUE)
+        command.upgrade(_alembic_config(), _CATALOGUE_REVISION)
 
         assert _scalar(upgraded, "SELECT COUNT(*) FROM learning_resources") == before
 

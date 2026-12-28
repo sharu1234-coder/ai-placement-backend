@@ -75,7 +75,18 @@ def _scalar(url: str, sql: str, params=None):
 
 @pytest.fixture()
 def curated(migration_target):
-    command.upgrade(_alembic_config(), "head")
+    """Stops at the curation revision, not at `head`.
+
+    Every assertion in this file is about what *curating* did, and several of them -- that no
+    role was promoted, that version 1 came through untouched -- are true of that revision and
+    are not meant to be claims about every revision that will ever follow it. Measuring them at
+    `head` quietly turned them into exactly that, so M5.3's promotion revision (b7c2f9e41d83),
+    whose entire purpose is to promote the thirteen curated roles, failed
+    `test_curation_promotes_no_role` as though the promotion were a defect.
+
+    Pinning changes no assertion. It makes each one measure the revision it is named after.
+    """
+    command.upgrade(_alembic_config(), _CURATION_REVISION)
     return migration_target
 
 
