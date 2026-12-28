@@ -48,7 +48,7 @@ These stop a release regardless of how much else is DONE.
 | RB-1 | **No production environment exists.** No Render account, service, database, bucket or Cron Job. No live request has ever been made. (`docs/PRODUCTION_DEPLOYMENT.md`) | **BLOCKED** | Owner — needs account creation and a real key |
 | RB-2 | **No job provider is live.** `job_provider` resolves to `"none"`. Adzuna / Careerjet / Jobvetta are all unauthorised. | **BLOCKED** | Owner — paid external services |
 | RB-3 | **PostgreSQL behaviour is unverified locally.** The `talviora_test` password is deliberately not stored and must not be probed for. Postgres paths are exercised in CI only. | **BLOCKED (by design)** | Owner — or accept CI as the sole evidence |
-| RB-4 | **Nothing is pushed.** Three finished feature branches are local-only; no CI run and no PR exists for any M5.3 work. | **BLOCKED** | Owner — push authorisation |
+| RB-4 | **Nothing is pushed.** Eleven finished feature branches (7 backend, 4 Android) are local-only; no CI run and no PR exists for any M5.3 work. This is also what makes RB-3 unresolvable: the PostgreSQL migration and integration runs the directive asks for happen in CI, and CI needs a push. | **BLOCKED** | Owner — push authorisation |
 | RB-5 | `warm_speech_models_on_startup` contacts huggingface.co during startup. Unreviewed for a production boot path. | **OPEN** | Engineering |
 
 ---
@@ -69,8 +69,10 @@ These stop a release regardless of how much else is DONE.
 | M5.3-B3 Curate described roles | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-b3-role-curation` (stacked on B4) |
 | M5.3-B4 Technology-name aliases | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-b4-technology-aliases` |
 | M5.3-C Learning pathway intelligence | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-c-learning-plan` + android `feat/m5.3-f-role-learning-entry` — see detail below |
-| M5.3-D First-run onboarding | **IN PROGRESS** | UX landed; the async/performance half is NOT STARTED |
-| M5.3-E Career execution intelligence | **NOT STARTED** | Next in line; reuses Mission + next-best-action, no new engine |
+| M5.3-D First-run onboarding | **IMPLEMENTED** · LOCAL | UX landed; the async half landed 2026-12-28 — onboarding no longer blocks on the ~163s generation |
+| M5.3-E Career execution intelligence | **IMPLEMENTED** · LOCAL | branches `feat/m5.3-e-career-execution` + android `feat/m5.3-e-career-execution-ui`. No new task table and no second Career Strategy engine |
+| M5.3 Async AI processing | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-async-ai-processing` + android `feat/m5.3-async-resume-ui`, `feat/m5.3-async-placement-path-ui` — see §Async below |
+| M5.3 Product Manager resource coverage | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-pm-resource-coverage`. 3 of role 30's 4 skills now covered; case studies deliberately still empty |
 | M5.3-F Role learning reachability | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-f-role-learning-entry` |
 | M5.3-G Full verification | **NOT STARTED** | |
 
@@ -82,13 +84,23 @@ These stop a release regardless of how much else is DONE.
 | backend | `feat/m5.3-b4-technology-aliases` | 82 technology-name aliases (stacked on B1) |
 | backend | `feat/m5.3-b3-role-curation` | 25-role curation, HR alias fix, this tracker (stacked on B4) |
 | backend | `feat/m5.3-c-learning-plan` | role learning plan endpoint + service (stacked on B3) |
+| backend | `feat/m5.3-async-ai-processing` | resume parse deferred, `async_operations`, `GET /resumes/{id}/status`, 6 test files moved to the 202 contract (stacked on C) |
+| backend | `feat/m5.3-e-career-execution` | next-best-action resources + learning-plan projects/blueprints (stacked on async) |
+| backend | `feat/m5.3-pm-resource-coverage` | Atlassian/Google/Khan resources for Product Manager, allowlist entry, migration `e9b4c2d75a13` (stacked on E) |
 | android | `feat/m5.3-d-onboarding-resume-step` | onboarding step indicator and constants |
 | android | `feat/m5.3-f-role-learning-entry` | Profile entry into role learning, then the plan UI |
+| android | `feat/m5.3-async-resume-ui` | four-state upload flow + parse polling (stacked on F) |
+| android | `feat/m5.3-e-career-execution-ui` | NBA resource button, plan projects, practice note (stacked on async-resume-ui) |
+| android | `feat/m5.3-async-placement-path-ui` | generation polling and restart recovery (stacked on E-ui) |
 
-The four backend branches are **stacked, not parallel**. Alembic history is linear: two
-sibling branches each claiming the same `down_revision` produce two heads and collide on merge.
-Review them in order B1 → B4 → B3 → C. Only B1, B4 and B3 carry migrations; C adds none, so it
-is the one that could be reordered if review needs it.
+The backend branches are **stacked, not parallel**. Alembic history is linear: two sibling
+branches each claiming the same `down_revision` produce two heads and collide on merge.
+Review them in order **B1 → B4 → B3 → C → async → E → pm-resource-coverage**. Only B1, B4, B3
+and pm-resource-coverage carry migrations; C, async and E add none. `alembic heads` reports a
+single head, `e9b4c2d75a13`.
+
+The Android branches are likewise stacked: **D and F are independent of each other**, then
+F → async-resume-ui → E-ui → async-placement-path-ui.
 
 ### B2 is explicitly not approved
 
@@ -124,7 +136,7 @@ What the directive asked for, against what exists:
 | Current and target proficiency | Partly — current is the evidence state; "target" is the objective, derived from the stored `assessment_type`, not a numeric target |
 | Learning objectives | Done — one per requirement, from `assessment_type`; not generated prose |
 | Relevant verified resources | Done — reuses the M5.2 catalogue unchanged |
-| Practical exercises / projects / assessments | **NOT STARTED** — `project_builder` and `assessment_service` exist but the plan does not yet pull from them. This is the honest remaining half of §3. |
+| Practical exercises / projects / assessments | **IMPLEMENTED** (M5.3-E, 2026-12-28) — `PlanRequirement` now carries `projects` and `practice_blueprint_id`, read from the student's own primary `CareerPath`. No new table: `CareerPathSkillItem.practice_blueprint_id` and `CareerPathProject.skills_demonstrated` already linked skills to assessments and projects. Rendered as a PROVE IT section per requirement. |
 | Progress tracking | Done — reuses `learning_progress_service` |
 | Next recommended action | Done — one action, `learn` / `prove` / `none`, with its reason |
 | Traceable reason for every recommendation | Done — asserted by test |
@@ -188,73 +200,123 @@ vocabulary entries first, then resources, then curate — in that order.
 
 ### Learning resource gaps
 
-53 resources covering 39 of 54 active canonical skills. Resources must be **real, verified
-URLs**; inventing them is forbidden, and `scripts/reverify_learning_resources.py` stays gated
-behind `--confirm-outbound-requests` plus `--apply`.
+58 resources covering 42 of 54 active canonical skills (53 / 39 before 2026-12-28). Resources
+must be **real, verified URLs**; inventing them is forbidden, and
+`scripts/reverify_learning_resources.py` stays gated behind `--confirm-outbound-requests` plus
+`--apply`. It has **not** been run: every row in the catalogue is `verification_status='curated'`
+with `last_verified_at` NULL, which means a reviewer checked the publisher and the URL's shape
+offline and nobody opened the page.
 
 | Gap | Detail |
 |---|---|
-| **Product Manager (30) has zero resources** | All four of its skills — Communication, Requirements analysis, Case studies, Data interpretation — have none. It is the only measurable role that is not learning-ready. |
-| Aptitude | Weighted by 9 roles, zero resources. The single widest gap. |
+| ~~**Product Manager (30) has zero resources**~~ | **Closed for 3 of 4 skills** (migration `e9b4c2d75a13`, 2026-12-28). Requirements analysis → Atlassian's PRD and user-stories guides. Communication → Google's Technical Writing One and course overview. Data interpretation → the Khan Academy statistics course this catalogue already lists under Statistics, reused rather than a new URL invented. |
+| **Case studies — still empty, deliberately** | Searched; nothing met the bar. Every candidate was a paid or freemium interview-prep vendor (Exponent, Product School, Leland, CaseBasix) or a consultancy blog, against a catalogue whose other 57 rows are free first-party publishers. MIT OpenCourseWare's case-based courses are archived 2004–2014 economics and operations material, not product cases. The API's honest empty state is the better answer, and the UI already says it in those words. |
+| Aptitude | Weighted by 9 roles, zero resources. The single widest gap. **Out of scope** for the Product Manager work and nothing was searched for it. |
 | HR Recruiter (76) | 9 of 10 skills unresourced |
-| Soft/case-study skills | Communication, Conflict Resolution, Interviewing Techniques, Communication & Storytelling, Case studies, Analytics case studies, Data interpretation — none resourced |
-| Resourceless canonical skills | 15 of 54 |
+| Analytics case studies | Still unresourced. Same reasoning as Case studies; also out of scope and unsearched. |
+| Other soft skills | Conflict Resolution, Interviewing Techniques, Communication & Storytelling — still unresourced |
+| Resourceless canonical skills | 12 of 54 |
+
+One reviewed change to a security-adjacent list came with this: **`www.atlassian.com` was added
+to `HOST_ALLOWLIST`** in `app/services/resource_verification.py`. That module's own rule is that
+adding a publisher is a reviewed change rather than a data entry, so it is flagged here for
+review: it meets the same bar as the vendor-authored hosts already on the list
+(`www.cloudflare.com`, `www.nngroup.com`), is free to read and has stable URLs.
+`developers.google.com` and `www.khanacademy.org` were already allowlisted.
 
 ---
 
-## Async AI processing — investigation result (§6)
+## Async AI processing (§6) — built
 
-**Status: NOT STARTED (implementation). Investigation VERIFIED by grep, 2026-12-28.**
+**Status: IMPLEMENTED · LOCAL, 2026-12-28.** Not VERIFIED: no CI run, therefore no PostgreSQL
+run, and no Linux Android run. Everything below was measured locally, with every pytest exit
+code read from the log rather than from a shell wrapper.
 
-§6 asks to investigate the existing background-processing architecture *before* selecting an
-implementation, and not to introduce unnecessary infrastructure. The investigation's answer is
-that **almost all of the machinery already exists** and is already in production use for one
-feature. Nothing needs to be invented; two endpoints need to be moved onto the existing pattern.
+Both endpoints §6 names now return **202** and do their AI work after the response:
 
-### What already exists
+| Endpoint | Was | Now | Status read from |
+|---|---|---|---|
+| `POST /resumes` | 201 after a 98–183 s parse | 202, parse deferred | `GET /resumes/{id}/status` |
+| `POST /placement-path/generate` | 201 after a ~163 s generation | 202, generation deferred | `GET /placement-path/status` |
 
-| Piece §6 asks for | Where it already is |
+### The durability question, answered rather than avoided
+
+§6 says not to pretend `BackgroundTasks` is durable across process crashes. It is not, and
+nothing here claims otherwise. The decision is recorded in full in the module docstring of
+`app/services/async_operations.py`; the short form:
+
+* A durable job system answers *"how does this work resume after the process dies?"*
+* These two operations do not need that answer, because **the state is already durable**
+  (`OperationClaim` is a row with a `UNIQUE (profile_id, idempotency_key)` constraint), the
+  **executor does not need to be** (`CLAIM_TIMEOUT` already defines the dead-worker case), there
+  is **nothing to resume** (no durable partial effects — a dead parse leaves a `Resume` row at
+  `processing`, a dead generation leaves no path at all), and the person who wants the answer is
+  **holding the phone** and can press the button again.
+* A queue would buy automatic resumption after a crash, at the cost of a broker, a worker
+  deployment, a second thing to monitor and a new class of failure — in a product that has no
+  production environment at all yet (RB-1).
+
+**No Redis, no Celery, no broker, no worker process, no new task table.** If that trade ever
+stops holding — many operations, or one whose partial effects are expensive to redo — the honest
+fix is a durable queue, not a bigger version of this. The docstring says so, so that the next
+person changing it knows it was a decision.
+
+### What a crash looks like to the student
+
+`unconfirmed`, never `failed`. A claim still in `claimed` past `idempotency.CLAIM_TIMEOUT`
+(15 minutes) reads as `unconfirmed` — derived at read time and **never written back**, so the
+read path stays read-only. Both clients say "we lost track of this", not "it broke", because the
+server genuinely does not know which happened. An `unconfirmed` operation names no result id:
+a claim that never settled has nothing it can vouch for.
+
+### Two corrections to this tracker's own earlier recommendation
+
+The investigation section this replaces got two things wrong, recorded here rather than quietly
+overwritten:
+
+1. *"Add a status column to `PlacementPath` mirroring `Resume.parse_status`."* **Not possible.**
+   `PlacementPath.status` is `active`/`superseded` under the partial unique index
+   `uq_placement_path_one_active_per_profile`, so there is no room in that column for "being
+   built", and a second status column would have been the second status vocabulary the same
+   recommendation forbade. The generation's state lives on the `OperationClaim` row instead —
+   which needed no migration at all.
+2. *"Generalise `PendingOperationStore` beyond its career-path keys."* **Not needed for either
+   endpoint.** The server already holds the durable row, and both clients recover by asking the
+   server. Career path needed a local record only because generating one *replaces* the current
+   path; a resume parse and a placement-path generation are both recoverable from a status read.
+
+### What stayed synchronous, deliberately
+
+Validation the student needs an answer to. `POST /placement-path/generate` still answers 422 on
+the request for "no analysed resume" and "no placement-relevant skills" — `build_generation_specs`
+runs before the claim is taken. Deferring those would turn an actionable sentence into a
+four-minute wait ending in a generic failure. A side benefit the concurrency suite now asserts:
+because validation runs *before* the claim, a refused request leaves no claim behind at all, so
+the student's next (correct) attempt under the same key cannot be answered 409 for a request that
+never ran.
+
+### Local verification
+
+| Run | Result |
 |---|---|
-| Background execution | `fastapi.BackgroundTasks`, already used by `app/api/career_path.py` |
-| Processing states | `Resume.parse_status` — `pending` / `processing` / `completed` / `failed`, already written by `resume_service.py:298` and `:374` |
-| Duplicate request prevention | `app/services/idempotency.py` — `OperationClaim`, key normalisation, fingerprinting, `OperationInProgressError` |
-| Progress polling target | `GET /resumes/me/latest` already returns `parse_status`; `GET /resumes/{id}/analysis` already exists |
-| Client-side pending state across restart | `PendingOperationStore` (Android) — operation id, requested role, `started_at`, deadline, corruption-tolerant |
-| Timeout / deadline / recovery semantics | `CareerPathGenerationLifecycle` (Android) — one final check past the deadline, and an expired outcome reported as **unconfirmed, never as a failure** |
+| `tests/unit/test_m53_async_operations.py` | 23 passed |
+| `tests/api/test_m53_async_resume.py` | 15 passed |
+| `tests/api/test_m53_async_placement_path.py` | 17 passed |
+| `tests/api/test_placement_path.py` | 23 passed |
+| `tests/api/test_placement_path_concurrency.py` + `test_business_claim.py` | 40 passed — including the ten-way race, one model call, one active path |
+| `tests/api/test_ai_output_leak_parity.py` | 32 passed |
+| Android `testDevDebugUnitTest` / `testProdDebugUnitTest` | 1910 tests, 7 failed — the 7 known Windows-only flakes, unchanged |
 
-### What is actually missing
+### What is NOT covered
 
-Exactly two endpoints still do their AI work inside the request:
-
-| Endpoint | Measured | BackgroundTasks? |
-|---|---|---|
-| `POST /resumes` | ~130 s | **No** (`grep -c BackgroundTasks app/api/resumes.py` → 0) |
-| `POST /placement-path/generate` | ~202 s | **No** (same, 0) |
-
-`Resume` already has the status column these would need; `PlacementPath` does not and would
-need one.
-
-### Recommended implementation — no new infrastructure
-
-1. Move the AI work in both endpoints into `BackgroundTasks`, exactly as `career_path.py` does.
-   Return 202 with the existing status field rather than blocking.
-2. Add a status column to `PlacementPath` mirroring `Resume.parse_status`. Do **not** add a
-   second status vocabulary.
-3. Poll the existing read endpoints. Do not add a parallel "jobs" resource.
-4. Reuse `idempotency.py` for duplicate-submit protection — it already raises
-   `OperationInProgressError`, which is the exact case.
-5. On Android, generalise `PendingOperationStore` beyond its current career-path keys and reuse
-   `CareerPathGenerationLifecycle`'s rules verbatim, including "unconfirmed, never a failure".
-
-**No queue, no broker, no worker process, no Celery, no Redis.** Those would be the
-"unnecessary infrastructure" §6 names, and the single-process FastAPI deployment this project
-targets does not need them for two endpoints.
-
-**One caveat to settle before implementing.** `BackgroundTasks` runs in the same process as the
-web server, so a restart mid-task loses the task. The client already tolerates exactly this —
-`CareerPathGenerationLifecycle` reports an expired operation as unconfirmed rather than failed —
-so the behaviour is defined, but it should be a stated product decision rather than an accident
-of the implementation.
+* **No wall-clock proof that the request returns early.** Starlette's `TestClient` runs
+  background tasks before the request returns, so every test here observes the deferred work as
+  already finished. That the response is *composed* without the result is assertable and is
+  asserted; that it is *sent* earlier is a property of the ASGI server. Measuring it with a
+  stopwatch against an inline task would be theatre.
+* **No PostgreSQL run** (RB-3) and **no CI run** (RB-4).
+* **No emulator run.** Instrumentation tests are compiled (`assembleDevDebugAndroidTest`), not
+  executed.
 
 ---
 
@@ -303,9 +365,17 @@ the last command's status instead.
 | M5.3-C learning plan (unit) | `pytest tests/unit/test_m53_learning_plan.py` | **35 passed** (exit 0) |
 | M5.3-C learning API | `pytest tests/api/test_learning_resources_api.py` | **53 passed** (exit 0), 10 of them new |
 | M5.3-C affected-suite regression | `pytest <m52 matching, b3, role catalog, learning plan>` | **119 passed** (exit 0) |
+| Async operations (unit) | `pytest tests/unit/test_m53_async_operations.py` | **23 passed** (exit 0) |
+| Async resume upload | `pytest tests/api/test_m53_async_resume.py` | **15 passed** (exit 0) |
+| Async placement path | `pytest tests/api/test_m53_async_placement_path.py` | **17 passed** (exit 0) |
+| Placement path + concurrency | `pytest tests/api/test_placement_path{,_concurrency}.py tests/unit/test_business_claim.py` | **63 passed** (exit 0) — ten-way race still one model call, one active path |
+| AI output leak parity | `pytest tests/api/test_ai_output_leak_parity.py` | **32 passed** (exit 0) |
+| M5.3-E career execution | `pytest tests/unit/test_next_best_action_service.py tests/unit/test_m53_learning_plan.py` | **81 passed** (exit 0) — 36 + 45 |
+| PM resources + catalogue migration | `pytest tests/unit/test_m53_pm_resources_migration.py tests/unit/test_m52_catalogue_migration.py` | **38 passed** (exit 0) — 13 new, and M5.2's own decision test still green |
+| Resource verification sweep | `pytest tests/unit -k "verification or allowlist or catalogue or resource"` | **155 passed** (exit 0) |
 | Backend lint | `ruff check app tests scripts` | **All checks passed** (exit 0) |
-| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1897 tests, 7 failures** (the known flakes) |
-| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1897 tests, 7 failures** (same) |
+| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1910 tests, 7 failures** (the known flakes) |
+| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1910 tests, 7 failures** (same) |
 | Android lint + assembly | `gradlew.bat lintDevDebug assembleDevDebug assembleDevDebugAndroidTest` | **BUILD SUCCESSFUL** (exit 0) |
 | Full backend suite | `pytest -q` | ~5,892 tests, **1h30m–2h20m locally** — use CI |
 
@@ -314,8 +384,8 @@ exits 1 on the known flakes, which would otherwise mask a real failure.
 
 The 7 failures are `PendingOperationStoreTest` (3) and `CareerPathGenerationLifecycleTest` (4) —
 Windows-only, real on-disk DataStore, green on Linux CI. **Unchanged in count and identity**
-across this cycle; 1884 → 1897 is exactly the 13 tests added, which is how the baseline is held
-honest rather than asserted.
+across every cycle so far; 1884 → 1897 → 1910 is exactly the tests added each time, which is
+how the baseline is held honest rather than asserted.
 
 A count that moves by more than the tests added is a regression, not a flake. Check the identity
 list, not just the total.
@@ -344,24 +414,25 @@ Not preferences. Violating any of these invalidates the work.
 
 ## Next recommended action
 
-1. **Push authorisation** for the six local branches — none has been through CI, and CI is the
-   only place PostgreSQL and the Android flakes are tested honestly (clears RB-4, and is the only
-   thing standing between several IMPLEMENTED items and VERIFIED).
-2. **Authorise resource authoring** for Aptitude and the soft-skill cluster (Communication,
-   Requirements analysis, Case studies, Data interpretation). This is the single change that
-   moves learning-ready closest to measurable, and it is blocked on a human supplying real
-   verified URLs — inventing them is forbidden, so no agent can clear it.
-3. **M5.3-E** (career execution) on top of the now-populated weights, reusing Mission and
-   next-best-action. Note that `next_best_action_service.py` currently contains **zero**
-   references to learning or resources — the action engine does not know the catalogue exists,
-   which is the concrete integration gap E should close.
-4. **Finish §3's remaining half for M5.3-C**: exercises, projects and assessments. The plan
-   composes requirements, evidence, resources and progress; it does not yet pull from
-   `project_builder` or `assessment_service`, both of which already exist.
+1. **Push authorisation** for the eleven local branches — none has been through CI, and CI is
+   the only place PostgreSQL and the Android flakes are tested honestly (clears RB-4, and is the
+   only thing standing between every IMPLEMENTED item and VERIFIED). This is now the single
+   biggest item on the list by some distance: four migrations and two reworked concurrency
+   contracts have never run against PostgreSQL.
+2. **Review the `HOST_ALLOWLIST` addition** (`www.atlassian.com`). That module's own rule makes
+   adding a publisher a reviewed change, and this one was made by an agent.
+3. **Authorise resource authoring** for Aptitude (9 roles, zero resources — the widest remaining
+   gap) and for the case-study cluster. Case studies was searched and deliberately left empty:
+   nothing free and first-party exists at this catalogue's bar, so clearing it needs a human
+   either supplying a source or accepting a paid one as a policy change. Inventing URLs is
+   forbidden, so no agent can clear it.
+4. **Run the generation flows on a real device.** Both new polling loops are unit-tested with a
+   virtual clock and compiled for instrumentation, but no emulator has executed them, so nothing
+   has yet watched a real three-minute wait on a real screen.
 5. **Vocabulary expansion** for one deliberately-uncurated group — mobile (5 roles) is the
    best candidate, since Android/iOS/Flutter/React Native skills are assessable under the
    existing `technical` and `coding` types, unlike the Core Engineering domain skills.
-6. Async AI work for the two slow endpoints, as its own batch.
+6. **M5.3-G full verification**, which is mostly a restatement of (1): it cannot be done without CI.
 
 **An audit lesson worth keeping.** Role-level learning passed every test it had and was
 unreachable. Route-contract tests proved the builder matched the pattern; none proved anyone
@@ -371,3 +442,9 @@ called the builder. When a feature is "done but invisible", check for a caller, 
 production caller. Three copies of `evidenceStateDisplay` had a comment demanding they stay
 identical and no test checking that they did. Grep for callers of anything that looks finished;
 a green test proves the code works, never that anything runs it.
+
+**A third lesson, from this cycle.** This tracker's own async recommendation was wrong in two
+places — it proposed a `PlacementPath` status column that a partial unique index makes impossible,
+and a client-side pending-operation store that neither endpoint needs. Both are recorded above
+rather than quietly replaced. A plan written from a grep is a hypothesis; the code is the
+authority, and a tracker that edits away its own mistakes stops being evidence of anything.
