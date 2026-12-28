@@ -94,6 +94,10 @@ class TransactionProbe:
         # before/after claim measurable rather than asserted: the question is not only "was one
         # open during the AI call" but "how long did any of them last".
         self.finished: list[dict] = []
+        # Every AI call's window, as (began, ended) on the same perf_counter clock as the
+        # transaction records above. Durations alone cannot say whether two things overlapped;
+        # intervals can, and overlap is the invariant this file is named for.
+        self.ai_windows: list[tuple[float, float]] = []
 
     # -- listeners ---------------------------------------------------------------------
 
@@ -108,9 +112,14 @@ class TransactionProbe:
     def _after_end(self, session):
         started = self.open.pop(id(session), None)
         if started is not None:
+            ended = time.perf_counter()
             self.finished.append({
-                "ms": (time.perf_counter() - started[1]) * 1000,
+                "ms": (ended - started[1]) * 1000,
                 "wrote": id(session) in self.wrote,
+                # Absolute endpoints, so a transaction can be compared against an AI call's
+                # window and not merely against its length.
+                "started": started[1],
+                "ended": ended,
             })
         self.wrote.discard(id(session))
 
@@ -251,12 +260,14 @@ class ProbingAI(AIProvider):
 
     def generate_structured(self, prompt, schema):
         self.calls += 1
+        began = time.perf_counter()
         self.probe.snapshot(schema.__name__)
         if self.delay:
             # Stands in for a slow model. The second snapshot is what proves the transaction did
             # not merely exist when the call started but was still open when it returned.
             time.sleep(self.delay)
             self.probe.snapshot(f"{schema.__name__}:returned")
+        self.probe.ai_windows.append((began, time.perf_counter()))
         if schema is GeneratedQuestion:
             return SAMPLE_GENERATED_SHORT_ANSWER if self.short_answer else SAMPLE_GENERATED_MCQ
         if schema is GeneratedRoadmap:
@@ -668,9 +679,36 @@ def test_no_transaction_outlives_the_ai_call_it_used_to_contain(client, auth_hea
               f"write-holding: {sum(1 for t in probe.finished if t['wrote'])}")
 
     assert not probe.open_at_ai, f"a transaction was open during the AI call: {probe.describe()}"
-    assert longest < delay_ms, (
-        f"the longest transaction lasted {longest:.1f}ms, which is at least as long as the "
-        f"{delay_ms:.0f}ms AI call -- something is still spanning it"
+
+    # The same claim as before, asserted on intervals instead of on durations.
+    #
+    # This line used to read `assert longest < delay_ms`: if nothing spans a 400ms call, nothing
+    # should last 400ms either. That inference holds in one direction only. It asks whether any
+    # transaction was *as long as* the AI call, when the question is whether any transaction
+    # *overlapped* it -- and on a loaded runner a write phase that ran entirely after the call can
+    # outlast the call without touching the invariant. CI duly reported `assert 415.3 < 400.0` on
+    # a commit whose only change from two green runs was a line of documentation, with
+    # `probe.open_at_ai` empty in that very run: six transactions, all write-holding, none of them
+    # anywhere near the model.
+    #
+    # Comparing endpoints drops the coupling to how fast the machine happens to be, and is
+    # strictly stronger rather than looser: a transaction that genuinely contained the AI call
+    # must overlap its window, so every regression the old line could catch is still caught, while
+    # a slow write that says nothing about the boundary no longer fails the test. The measured
+    # numbers stay in the printed line above, so they are still in front of whoever reads CI.
+    # Without this the comprehension below is vacuously true whenever the provider was never
+    # called -- which is exactly how a boundary test quietly stops testing anything.
+    assert probe.ai_windows, "the AI provider was never called, so no window was recorded"
+    spanning = [
+        t
+        for t in probe.finished
+        for began, ended in probe.ai_windows
+        if t["started"] < ended and t["ended"] > began
+    ]
+    assert not spanning, (
+        f"{len(spanning)} transaction(s) overlapped an AI call window rather than ending before "
+        "it and starting again after: "
+        + "; ".join(f"{t['ms']:.1f}ms wrote={t['wrote']}" for t in spanning)
     )
 
 
