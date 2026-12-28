@@ -39,6 +39,24 @@ class NextBestActionItem(BaseModel):
     # route, so nothing here can point somewhere that does not exist.
     destination: Optional[str] = None
 
+    # --- the concrete thing to open (M5.3-E) ------------------------------------------------
+    # Until M5.3-E the ladder could say "Learn SQL" and stop there, while a curated, verified
+    # catalogue of SQL material sat one table away -- the action engine had no reference to
+    # learning resources at all. These carry the specific resource, when one genuinely exists.
+    #
+    # All optional, and all None together. A skill with nothing curated for it gets an action
+    # with no resource rather than a placeholder, because a resource field that is never empty
+    # is a resource field that is sometimes invented. The client renders the button only when
+    # `resource_id` is present, so "no material yet" shows as an action without a shortcut
+    # instead of a button that goes nowhere.
+    resource_id: Optional[int] = None
+    resource_title: Optional[str] = None
+    resource_url: Optional[str] = None
+    # A ready-made practice assessment for this skill, taken from the student's own Career Path
+    # skill item (`practice_blueprint_id`) -- never minted here. This is the link that already
+    # existed between a skill and a way to prove it; M5.3-E only surfaces it.
+    blueprint_id: Optional[int] = None
+
 
 class NextBestActionRead(NextBestActionItem):
     """The endpoint's response: the single top action, plus the ranked remainder.

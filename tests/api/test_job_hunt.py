@@ -160,7 +160,7 @@ def upload_resume(client, auth_headers) -> int:
             files={"file": ("cv.pdf", make_pdf_with_text("Python SQL engineer"), "application/pdf")},
             headers=auth_headers,
         )
-        assert resp.status_code == 201, resp.text
+        assert resp.status_code == 202, resp.text
         return resp.json()["id"]
     finally:
         app.dependency_overrides.pop(get_ai_provider, None)

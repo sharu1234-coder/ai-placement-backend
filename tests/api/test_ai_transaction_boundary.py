@@ -364,7 +364,7 @@ def test_authentication_alone_opens_a_transaction_that_outlives_the_route_body(c
 
 def test_resume_upload_makes_no_ai_call_inside_a_transaction(client, auth_headers, ai, probe):
     resp = client.post("/resumes", files={"file": ("r.pdf", _pdf(), "application/pdf")}, headers=auth_headers)
-    assert resp.status_code == 201
+    assert resp.status_code == 202
     assert_no_transaction_during_ai(probe, "POST /resumes")
 
 
@@ -742,7 +742,7 @@ def test_placement_alarm_challenge_makes_no_ai_call_inside_a_transaction(client,
     # closer to production than inserting the rows directly.
     assert client.post(
         "/resumes", files={"file": ("r.pdf", _pdf(), "application/pdf")}, headers=auth_headers
-    ).status_code == 201
+    ).status_code == 202
     probe.snapshots.clear()
     resp = client.post("/placement-alarm/challenges", json={"client_alarm_id": "a1"}, headers=auth_headers)
     assert resp.status_code == 201

@@ -96,7 +96,7 @@ def _upload_resume(client, auth_headers, filename="resume.pdf", text=RESUME_TEXT
         files={"file": (filename, make_pdf_with_text(text), "application/pdf")},
         headers=auth_headers,
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 202
     return resp.json()["id"]
 
 
@@ -138,7 +138,7 @@ def test_create_ats_check_for_a_docx_resume_succeeds_without_pdf_layout_signals(
         },
         headers=auth_headers,
     )
-    assert upload_resp.status_code == 201
+    assert upload_resp.status_code == 202
     resume_id = upload_resp.json()["id"]
 
     resp = client.post(f"/resumes/{resume_id}/ats-check", json={}, headers=auth_headers)
@@ -183,8 +183,10 @@ def test_create_ats_check_on_resume_with_failed_parse_still_succeeds(client, aut
         files={"file": ("resume.pdf", make_pdf_with_text(RESUME_TEXT), "application/pdf")},
         headers=auth_headers,
     )
-    assert upload_resp.json()["parse_status"] == "failed"
     resume_id = upload_resp.json()["id"]
+    # The parse is deferred, so its outcome is read where a real client reads it rather than
+    # from the upload response, which is composed before the parse runs.
+    assert client.get(f"/resumes/{resume_id}/status", headers=auth_headers).json()["state"] == "failed"
 
     resp = client.post(f"/resumes/{resume_id}/ats-check", json={}, headers=auth_headers)
 

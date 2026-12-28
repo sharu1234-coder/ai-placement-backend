@@ -79,6 +79,19 @@ def use_fake_ai():
     app.dependency_overrides.pop(get_ai_provider, None)
 
 
+def _parse_status(client, headers, resume_id):
+    """What a real client does after a 202: read the deferred parse's outcome.
+
+    Starlette's TestClient runs background tasks before it returns from the request, so
+    by the time the upload response is in hand the deferred parse has already run. One
+    read is therefore enough, and a polling loop here would only be pretending to wait
+    for something that has already happened.
+    """
+    resp = client.get(f"/resumes/{resume_id}/status", headers=headers)
+    assert resp.status_code == 200
+    return resp.json()
+
+
 def test_upload_resume_success(client, auth_headers, use_fake_ai):
     use_fake_ai(FakeAIProvider(parsed=SAMPLE_PARSED_RESUME))
 
@@ -88,11 +101,17 @@ def test_upload_resume_success(client, auth_headers, use_fake_ai):
         files={"file": ("resume.pdf", pdf_bytes, "application/pdf")},
         headers=auth_headers,
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 202
     body = resp.json()
-    assert body["parse_status"] == "completed"
-    assert body["analysis"]["skills"] == ["Python", "SQL"]
-    assert body["analysis"]["ats_score"] == 72.0
+    # Accepted without waiting for the parse: the student gets their resume id back in the
+    # time a file write takes, not in the time a language model takes.
+    assert body["parse_status"] == "processing"
+    assert body["analysis"] is None
+
+    settled = _parse_status(client, auth_headers, body["id"])
+    assert settled["state"] == "completed"
+    assert settled["analysis"]["skills"] == ["Python", "SQL"]
+    assert settled["analysis"]["ats_score"] == 72.0
 
 
 def test_get_my_latest_resume_reflects_uploaded_file_size(client, auth_headers, use_fake_ai):
@@ -212,10 +231,14 @@ def test_ai_failure_still_creates_resume_with_failed_status(client, auth_headers
         files={"file": ("resume.pdf", make_pdf_with_text("Some resume text."), "application/pdf")},
         headers=auth_headers,
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 202
     body = resp.json()
-    assert body["parse_status"] == "failed"
-    assert body["analysis"] is None
+    assert body["parse_status"] == "processing"
+
+    # A parse that failed must say so rather than leaving the client polling a spinner.
+    settled = _parse_status(client, auth_headers, body["id"])
+    assert settled["state"] == "failed"
+    assert settled["analysis"] is None
 
 
 def test_get_resume_analysis(client, auth_headers, use_fake_ai):
@@ -727,8 +750,8 @@ def test_upload_accepts_a_pdf_at_exactly_the_page_limit(client, auth_headers, us
         headers=auth_headers,
     )
 
-    assert resp.status_code == 201
-    assert resp.json()["parse_status"] == "completed"
+    assert resp.status_code == 202
+    assert _parse_status(client, auth_headers, resp.json()["id"])["state"] == "completed"
 
 
 def test_upload_rejects_an_encrypted_pdf(client, auth_headers, use_fake_ai):
@@ -770,7 +793,7 @@ def test_upload_refuses_once_the_profile_resume_cap_is_reached(
             files={"file": (f"resume{i}.pdf", make_pdf_with_text(f"Resume version {i}"), "application/pdf")},
             headers=auth_headers,
         )
-        assert resp.status_code == 201
+        assert resp.status_code == 202
 
     third = client.post(
         "/resumes",
@@ -798,7 +821,7 @@ def test_a_second_students_uploads_are_not_blocked_by_the_firsts_cap(
         "/resumes",
         files={"file": ("resume.pdf", make_pdf_with_text("Student one"), "application/pdf")},
         headers=first_student,
-    ).status_code == 201
+    ).status_code == 202
     assert client.post(
         "/resumes",
         files={"file": ("resume.pdf", make_pdf_with_text("Student one again"), "application/pdf")},
@@ -810,7 +833,7 @@ def test_a_second_students_uploads_are_not_blocked_by_the_firsts_cap(
         "/resumes",
         files={"file": ("resume.pdf", make_pdf_with_text("Student two"), "application/pdf")},
         headers=second_student,
-    ).status_code == 201
+    ).status_code == 202
 
 
 def test_deleting_a_resume_frees_a_slot_for_another_upload(client, auth_headers, use_fake_ai, monkeypatch):
@@ -822,7 +845,7 @@ def test_deleting_a_resume_frees_a_slot_for_another_upload(client, auth_headers,
         files={"file": ("resume.pdf", make_pdf_with_text("First version"), "application/pdf")},
         headers=auth_headers,
     )
-    assert first.status_code == 201
+    assert first.status_code == 202
     resume_id = first.json()["id"]
 
     blocked = client.post(
@@ -839,7 +862,7 @@ def test_deleting_a_resume_frees_a_slot_for_another_upload(client, auth_headers,
         files={"file": ("resume.pdf", make_pdf_with_text("Second version"), "application/pdf")},
         headers=auth_headers,
     )
-    assert after_delete.status_code == 201
+    assert after_delete.status_code == 202
 
 
 def test_a_replayed_upload_does_not_consume_a_second_slot(client, auth_headers, use_fake_ai, monkeypatch):
@@ -855,7 +878,7 @@ def test_a_replayed_upload_does_not_consume_a_second_slot(client, auth_headers, 
         files={"file": ("resume.pdf", pdf_bytes, "application/pdf")},
         headers={**auth_headers, "Idempotency-Key": "retry-test-key-001"},
     )
-    assert first.status_code == 201
+    assert first.status_code == 202
     first_id = first.json()["id"]
 
     replay = client.post(
@@ -863,7 +886,7 @@ def test_a_replayed_upload_does_not_consume_a_second_slot(client, auth_headers, 
         files={"file": ("resume.pdf", pdf_bytes, "application/pdf")},
         headers={**auth_headers, "Idempotency-Key": "retry-test-key-001"},
     )
-    assert replay.status_code == 201
+    assert replay.status_code == 202
     assert replay.json()["id"] == first_id
 
     # The cap (1) was never actually exceeded by the replay: a genuinely new upload is still
@@ -888,11 +911,17 @@ def test_upload_docx_resume_success(client, auth_headers, use_fake_ai):
         files={"file": ("resume.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
         headers=auth_headers,
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 202
     body = resp.json()
-    assert body["parse_status"] == "completed"
-    assert body["analysis"]["skills"] == ["Python", "SQL"]
-    assert body["analysis"]["ats_score"] == 72.0
+    # Accepted without waiting for the parse: the student gets their resume id back in the
+    # time a file write takes, not in the time a language model takes.
+    assert body["parse_status"] == "processing"
+    assert body["analysis"] is None
+
+    settled = _parse_status(client, auth_headers, body["id"])
+    assert settled["state"] == "completed"
+    assert settled["analysis"]["skills"] == ["Python", "SQL"]
+    assert settled["analysis"]["ats_score"] == 72.0
 
 
 def test_upload_docx_with_list_and_table_content_is_parsed_through_to_completion(
@@ -914,8 +943,8 @@ def test_upload_docx_with_list_and_table_content_is_parsed_through_to_completion
         },
         headers=auth_headers,
     )
-    assert resp.status_code == 201
-    assert resp.json()["parse_status"] == "completed"
+    assert resp.status_code == 202
+    assert _parse_status(client, auth_headers, resp.json()["id"])["state"] == "completed"
 
 
 def test_pdf_and_docx_uploads_share_the_same_per_profile_slot_cap(
@@ -929,14 +958,14 @@ def test_pdf_and_docx_uploads_share_the_same_per_profile_slot_cap(
         files={"file": ("resume.pdf", make_pdf_with_text("PDF resume"), "application/pdf")},
         headers=auth_headers,
     )
-    assert first.status_code == 201
+    assert first.status_code == 202
 
     second = client.post(
         "/resumes",
         files={"file": ("resume.docx", make_minimal_docx(("DOCX resume",)), _DOCX_CONTENT_TYPE)},
         headers=auth_headers,
     )
-    assert second.status_code == 201
+    assert second.status_code == 202
 
     third = client.post(
         "/resumes",
@@ -1052,10 +1081,14 @@ def test_ai_failure_still_creates_docx_resume_with_failed_status(client, auth_he
         files={"file": ("resume.docx", make_minimal_docx(("Some resume text.",)), _DOCX_CONTENT_TYPE)},
         headers=auth_headers,
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 202
     body = resp.json()
-    assert body["parse_status"] == "failed"
-    assert body["analysis"] is None
+    assert body["parse_status"] == "processing"
+
+    # A parse that failed must say so rather than leaving the client polling a spinner.
+    settled = _parse_status(client, auth_headers, body["id"])
+    assert settled["state"] == "failed"
+    assert settled["analysis"] is None
 
 
 def test_get_resume_file_returns_the_uploaded_docx_with_its_own_media_type(
@@ -1108,7 +1141,7 @@ def test_a_replayed_docx_upload_does_not_consume_a_second_slot(
         files={"file": ("resume.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
         headers={**auth_headers, "Idempotency-Key": "docx-retry-test-key-001"},
     )
-    assert first.status_code == 201
+    assert first.status_code == 202
     first_id = first.json()["id"]
 
     replay = client.post(
@@ -1116,5 +1149,5 @@ def test_a_replayed_docx_upload_does_not_consume_a_second_slot(
         files={"file": ("resume.docx", docx_bytes, _DOCX_CONTENT_TYPE)},
         headers={**auth_headers, "Idempotency-Key": "docx-retry-test-key-001"},
     )
-    assert replay.status_code == 201
+    assert replay.status_code == 202
     assert replay.json()["id"] == first_id
