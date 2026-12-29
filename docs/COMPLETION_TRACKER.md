@@ -84,6 +84,7 @@ These stop a release regardless of how much else is DONE.
 | M5.3-F Role learning reachability | **VERIFIED** · MERGED | android PR #30, integrated by #34 merge `cdb8f96`; branch `feat/m5.3-f-role-learning-entry`. Post-merge CI `52372247275` |
 | M5.3-G Full verification | **NOT STARTED** | |
 | M6.4 Application identity | **VERIFIED** · MERGED (Android only) | android PR #35 → `career-strategy-intelligence`, merge `c2e0d0b`, CI `52515916122`. Identity **retained**, not migrated — see below |
+| M6.8 Completion tracker correction | **VERIFIED** · MERGED | backend PR #42 → `professional-presence-intelligence`, merge `a7f269b`, post-merge CI `52556739253`. Documentation only — this file alone, no application change; branch `docs/m6.8-tracker-correction`. This row was added after #42 merged and is not part of it |
 
 Every row above marked MERGED was checked individually, not inferred from the batch:
 `git rev-list --no-merges --count <dev>..<feature-head>` returns **0** for all 14 feature
