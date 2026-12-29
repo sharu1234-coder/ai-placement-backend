@@ -4,7 +4,7 @@
 Supersedes per-milestone status claims scattered across other docs. If another document
 disagrees with this one, this one is newer — check its date and fix the other.
 
-Last updated: **2026-12-28**
+Last updated: **2026-12-29**
 Covers both repositories: `ai-placement-backend` and `ai-placement-android`.
 
 ---
@@ -30,8 +30,14 @@ tracker starts lying:
 - **LOCAL** — committed to a feature branch and **not pushed**. No CI has seen it, which means
   no PostgreSQL run and no Linux Android run. A LOCAL item can be VERIFIED locally and still
   carry real unverified risk; RB-3 and RB-4 were exactly that risk until 2026-12-28.
-- **PR OPEN** — pushed, CI green, awaiting review and merge. Everything M5.3 is now here.
-  CI-green is stronger evidence than LOCAL, and still not MERGED.
+  **No M5.3 item is LOCAL any more** — all of it was pushed, CI-verified and merged across
+  2026-12-28/29. The definition is kept because it is the one that made the risk legible.
+- **PR OPEN** — pushed, CI green, awaiting review and merge. CI-green is stronger evidence than
+  LOCAL, and still not MERGED. **Nothing M5.3 sits here any more either**; this state was where
+  all of M5.3 stood on 2026-12-28, between the pushes and the merges.
+
+None of the three implies **deployed**. Nothing in either repository has ever been deployed —
+see RB-1. A merged, CI-green development branch is the furthest any work has travelled.
 
 Two rules this file exists to enforce:
 
@@ -66,19 +72,26 @@ These stop a release regardless of how much else is DONE.
 | M5.2 Verified Learning Resources | **MERGED** | Backend PR #32/#33, Android PR #27/#28 |
 | M5.2 Post-Audit Fixes | **MERGED** | Merges `5a84baa`, `154dc60` |
 | M5.3-A Discovery | **VERIFIED** | 56/67 gap confirmed by service-level measurement |
-| M5.3-B1 Weight version promotion | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-b1-weight-version-promotion` |
+| M5.3-B1 Weight version promotion | **VERIFIED** · MERGED | PR #34 → dev directly, merge `8377fbe`; branch `feat/m5.3-b1-weight-version-promotion`. Post-merge CI `52383048066` |
 | M5.3-B2 Role consolidation | **PROPOSAL ONLY — NOT APPROVED** | See below |
-| M5.3-B3 Curate described roles | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-b3-role-curation` (stacked on B4) |
-| M5.3-B4 Technology-name aliases | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-b4-technology-aliases` |
-| M5.3-C Learning pathway intelligence | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-c-learning-plan` + android `feat/m5.3-f-role-learning-entry` — see detail below |
-| M5.3-D First-run onboarding | **IMPLEMENTED** · LOCAL | UX landed; the async half landed 2026-12-28 — onboarding no longer blocks on the ~163s generation |
-| M5.3-E Career execution intelligence | **IMPLEMENTED** · LOCAL | branches `feat/m5.3-e-career-execution` + android `feat/m5.3-e-career-execution-ui`. No new task table and no second Career Strategy engine |
-| M5.3 Async AI processing | **IMPLEMENTED** · LOCAL | branches `feat/m5.3-async-ai-processing`, `feat/m5.3-async-placement-path` + android `feat/m5.3-async-resume-ui`, `feat/m5.3-async-placement-path-ui` — see §Async below |
-| M5.3 Product Manager resource coverage | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-pm-resource-coverage`. 3 of role 30's 4 skills now covered; case studies deliberately still empty |
-| M5.3-F Role learning reachability | **IMPLEMENTED** · LOCAL | branch `feat/m5.3-f-role-learning-entry` |
+| M5.3-B3 Curate described roles | **VERIFIED** · MERGED | PR #36, integrated by #41 merge `0152869`; branch `feat/m5.3-b3-role-curation` (stacked on B4). Post-merge CI `52383048066` |
+| M5.3-B4 Technology-name aliases | **VERIFIED** · MERGED | PR #35, integrated by #41 merge `0152869`; branch `feat/m5.3-b4-technology-aliases`. Post-merge CI `52383048066` |
+| M5.3-C Learning pathway intelligence | **VERIFIED** · MERGED | backend PR #37 → `0152869`; android PR #30 → `cdb8f96`. Branches `feat/m5.3-c-learning-plan` + android `feat/m5.3-f-role-learning-entry` — see detail below |
+| M5.3-D First-run onboarding | **VERIFIED** · MERGED | android PR #29 → dev directly, merge `bcd5d18`; the async half reached dev via `0152869`. Onboarding no longer blocks on the ~163s generation |
+| M5.3-E Career execution intelligence | **VERIFIED** · MERGED | backend PR #39 → `0152869`; android PR #32 → `cdb8f96`. Branches `feat/m5.3-e-career-execution` + android `feat/m5.3-e-career-execution-ui`. No new task table and no second Career Strategy engine |
+| M5.3 Async AI processing | **VERIFIED** · MERGED | backend PRs #38 + #41 → `0152869`; android PRs #31 + #33 → `cdb8f96`. Branches `feat/m5.3-async-ai-processing`, `feat/m5.3-async-placement-path` + android `feat/m5.3-async-resume-ui`, `feat/m5.3-async-placement-path-ui` — see §Async below |
+| M5.3 Product Manager resource coverage | **VERIFIED** · MERGED | PR #40, integrated by #41 merge `0152869`; branch `feat/m5.3-pm-resource-coverage`. 3 of role 30's 4 skills now covered; case studies deliberately still empty |
+| M5.3-F Role learning reachability | **VERIFIED** · MERGED | android PR #30, integrated by #34 merge `cdb8f96`; branch `feat/m5.3-f-role-learning-entry`. Post-merge CI `52372247275` |
 | M5.3-G Full verification | **NOT STARTED** | |
+| M6.4 Application identity | **VERIFIED** · MERGED (Android only) | android PR #35 → `career-strategy-intelligence`, merge `c2e0d0b`, CI `52515916122`. Identity **retained**, not migrated — see below |
 
-### Pull requests — merged history and the two that carry integration
+Every row above marked MERGED was checked individually, not inferred from the batch:
+`git rev-list --no-merges --count <dev>..<feature-head>` returns **0** for all 14 feature
+branches (8 backend, 6 Android) and each branch head is an **ancestor** of its development
+branch. The feature-branch names are kept because they are how the work is found in history.
+**MERGED is not deployed** — RB-1 still stands and nothing has been released.
+
+### Pull requests — merged history and the two that carried integration
 
 #### What happened on 2026-12-28, and why it did not integrate
 
@@ -120,7 +133,13 @@ the development branch, which turned it from the top leaf of a stack into the si
 lands everything. #34 is new, because all five Android PRs were already merged and none was
 left open to retarget.
 
-**Merge #41 before #34** — see *Cross-repo merge order* below.
+*Historical note.* The recommendation at the time was **merge #41 before #34** — see
+*Cross-repo merge order* below for why the placement-path contract pins an order. In the event
+both were merged on 2026-12-29 in the **reverse** order (Android #34 at 19:48:32Z, backend #41
+at 20:51:12Z). It cost nothing, because nothing is deployed and no device was ever talking to a
+backend. The reasoning is preserved rather than deleted because the constraint itself did not
+expire: it survives as a **deployment** constraint, restated unspent under *Next recommended
+action*.
 
 #### Merged on 2026-12-28 (all by the owner, `autoMerge=none`)
 
@@ -142,7 +161,7 @@ left open to retarget.
 Eleven of those twelve merged into a *feature* branch, which is why the merge count and the
 integration state disagree so completely.
 
-#### What the two integration PRs contain
+#### What the two integration PRs contained
 
 | Work | Where it came from | What it does |
 |---|---|---|
@@ -202,9 +221,12 @@ route to coverage is curation — which is what B3 does.
 
 ## M5.3-C — Learning intelligence (feature detail)
 
-**Status: IMPLEMENTED · PR OPEN (#37 backend, #30 Android) · CI green.** The reason it was not
-VERIFIED — no CI run, so no PostgreSQL and no Linux Android — no longer holds as of
-2026-12-28. What remains is review and merge, not evidence.
+**Status: VERIFIED · MERGED.** Backend PR #37 reached `professional-presence-intelligence`
+inside #41 (merge `0152869`); Android PR #30 reached `career-strategy-intelligence` inside #34
+(merge `cdb8f96`). The reason it was not VERIFIED — no CI run, so no PostgreSQL and no Linux
+Android — stopped holding on 2026-12-28, and post-merge CI on the development branches
+themselves (`52383048066`, `52372247275`) is green. Nothing here awaits review or merge.
+**Not deployed** — see RB-1.
 
 | Aspect | State |
 |---|---|
@@ -212,7 +234,7 @@ VERIFIED — no CI run, so no PostgreSQL and no Linux Android — no longer hold
 | Android | Role scope reads the plan instead of the flat list. Requirement groups, band pills with words, next-action card. Reachable from Profile → "See learning for this role" (M5.3-F). |
 | Tests | 35 backend unit + 10 backend API + 6 Android view-model + 7 Android label. All pass; backend pytest exit 0. |
 | Known limitations | Product Manager (30) had **zero** resources; three of its four skills are now covered (#40), `case_studies` deliberately still empty. 29 roles stay deliberately uncurated. |
-| Remaining blockers | None that are engineering-clearable. Needs review and merge. |
+| Remaining blockers | None. Merged and CI-verified. What stands between this and a student is RB-1 (no production environment), which engineering cannot clear. |
 
 What the directive asked for, against what exists:
 
@@ -315,9 +337,15 @@ review: it meets the same bar as the vendor-authored hosts already on the list
 
 ## Async AI processing (§6) — built
 
-**Status: IMPLEMENTED · LOCAL, 2026-12-28.** Not VERIFIED: no CI run, therefore no PostgreSQL
-run, and no Linux Android run. Everything below was measured locally, with every pytest exit
-code read from the log rather than from a shell wrapper.
+**Status: VERIFIED · MERGED.** Implemented 2026-12-28; CI-verified and merged 2026-12-29. The
+backend half reached `professional-presence-intelligence` via PRs #38 and #41 (merge
+`0152869`); the Android half reached `career-strategy-intelligence` via PRs #31 and #33 (merge
+`cdb8f96`). This section previously read *"Not VERIFIED: no CI run, therefore no PostgreSQL run,
+and no Linux Android run"* — true when written, and superseded by the CI sections below, where
+both PostgreSQL 17 and a booted API 36 emulator ran. **Not deployed** (RB-1). The local figures
+under *Local verification* are kept as the pre-CI record, not as the current evidence;
+everything there was measured locally, with every pytest exit code read from the log rather
+than from a shell wrapper.
 
 Both endpoints §6 names now return **202** and do their AI work after the response:
 
@@ -441,12 +469,25 @@ never ran.
 
 | Path | Measured | Status |
 |---|---|---|
-| `POST /resumes` | ~130 s, **inside the request** | **OPEN** — needs job queue + `processing` state + client polling |
-| `POST /placement-path/generate` | ~202 s, inside the request | **OPEN** — same fix |
+| `POST /resumes` | ~130 s of parse work, **formerly inside the request** | **CLOSED 2026-12-29** — returns `202`, parse deferred, polled via `GET /resumes/{id}/status` (`app/api/resumes.py:85` and `:229`). Merged in `0152869` |
+| `POST /placement-path/generate` | ~202 s of generation work, formerly inside the request | **CLOSED 2026-12-29** — returns `202`, generation deferred, polled via `GET /placement-path/status` (`app/api/placement_path.py:31` and `:117`). Merged in `0152869` |
 | Local `qwen3:8b` | 30/70 CPU/GPU, frequently exceeds the 240 s timeout | Known; keep AI off live-check critical paths |
 
-Deferred deliberately: both need a queue, a resume state machine and client polling. That is
-its own batch, not a patch.
+**What "closed" claims, and what it does not.** The AI work no longer runs inside the request,
+and the response is composed without its result — asserted by test, with the `202` and the
+status endpoint both present in the merged code at the lines cited. It does **not** claim a
+measured wall-clock improvement. As *What is NOT covered* records above, Starlette's
+`TestClient` runs background tasks before the request returns, so no test here observes an early
+send, and there is no production environment to measure one in (RB-1). The model did not get
+faster; it stopped being in the caller's way.
+
+**Still deliberately deferred — and not the same item.** The earlier note here said both paths
+"need a queue, a resume state machine and client polling. That is its own batch, not a patch."
+The state machine and the polling *were* that batch and they shipped. The **queue** was examined
+and deliberately not built — see *The durability question, answered rather than avoided* above.
+That stays a genuine future item rather than a closed one: if these operations ever multiply, or
+one acquires partial effects that are expensive to redo, the honest fix is a durable queue and
+not a larger version of `BackgroundTasks`.
 
 ---
 
@@ -473,18 +514,19 @@ the last command's status instead.
 | Resource verification sweep | `pytest tests/unit -k "verification or allowlist or catalogue or resource"` | **155 passed** (exit 0) |
 | Both workstreams, broad regression (29 suites) | `pytest <async, placement path, claim, learning, career, resource, migration suites>` | **761 passed, 0 failed** (exit 0, 7m09s) |
 | Backend lint | `ruff check app tests scripts` | **All checks passed** (exit 0) |
-| Android unit (dev) | `gradlew.bat testDevDebugUnitTest` | **1916 tests, 7 failures** (the known flakes) |
-| Android unit (prod) | `gradlew.bat testProdDebugUnitTest` | **1916 tests, 7 failures** (same) |
+| Android unit (dev) — 2026-12-28 cycle | `gradlew.bat testDevDebugUnitTest` | **1916 tests, 7 failures** (the known flakes) |
+| Android unit (prod) — 2026-12-28 cycle | `gradlew.bat testProdDebugUnitTest` | **1916 tests, 7 failures** (same) |
+| Android unit, both flavors — 2026-12-29 cycle | the same two tasks, with `--continue` | **1921 tests, 7 failures** in each flavor — the same 7 names; the +5 is `PlacementPathGenerationWireTest` |
 | Android lint + assembly | `gradlew.bat lintDevDebug assembleDevDebug assembleDevDebugAndroidTest` | **all ran** — `GRADLE EXIT: 1` from the two test tasks' known flakes, read from the log; `compileDevDebugAndroidTestKotlin` executed |
-| Full backend suite | `pytest -q` | ~5,892 tests, **1h30m–2h20m locally** — use CI |
+| Full backend suite (M5.3 pre-integration cycle, local) | `pytest -q` | ~5,892 tests, **1h30m–2h20m locally** — use CI. The integrated figure is larger and is CI's, not this one: **6,120 passed + 64 skipped = 6,184 collected** in run `52383048066` on `professional-presence-intelligence`. Do not read the two as the same measurement — different cycle, different branch, different runner. |
 
 Android test counts come from the JUnit XML, not the Gradle exit code: `testProdDebugUnitTest`
 exits 1 on the known flakes, which would otherwise mask a real failure.
 
 The 7 failures are `PendingOperationStoreTest` (3) and `CareerPathGenerationLifecycleTest` (4) —
 Windows-only, real on-disk DataStore, green on Linux CI. **Unchanged in count and identity**
-across every cycle so far; 1884 → 1897 → 1910 → 1916 is exactly the tests added each time,
-which is how the baseline is held honest rather than asserted.
+across every cycle so far; 1884 → 1897 → 1910 → 1916 → 1921 is exactly the tests added each
+time, which is how the baseline is held honest rather than asserted.
 
 A count that moves by more than the tests added is a regression, not a flake. Check the identity
 list, not just the total.
@@ -554,8 +596,9 @@ evidence exist rather than be assumed.*
 ### CI verification — 2026-12-29 (post-merge), the development branches themselves
 
 The runs above tested the *pull requests*. These are the first runs of the development branches
-as they now stand, and they are the only evidence that integration actually landed rather than
-that two diffs were once green.
+themselves once the M5.3 merges landed, and they are the only evidence that integration actually
+happened rather than that two diffs were once green. **The Android development branch has since
+moved past this run** — see *M6.4* below.
 
 | Check | Where | Result |
 |---|---|---|
@@ -575,6 +618,35 @@ D-15 regression test are both in `tests/unit/test_business_claim.py`; the bounda
 on intervals, with the former `longest < delay_ms` line surviving only as a comment explaining
 what replaced it; and all 5 `PlacementPathGenerationWireTest` cases are on the Android
 development branch.
+
+### M6.4 — Android application identity (2026-12-29, after the M5.3 merges)
+
+Android PR **#35** merged into `career-strategy-intelligence` at **12:00:03Z** as merge commit
+**`c2e0d0b`** (`c2e0d0b0bd306b440c5ecd780dbb8fe32b684b99`), now that branch's head. The push
+fired run **`52515916122`**: `build` **success**, `instrumentation` **success**.
+
+This is an identity **correction, not a migration**. An earlier plan to move to
+`com.talviora.ai` behind new Firebase projects was abandoned and reversed *before* the merge, so
+the final state keeps what already existed:
+
+| Setting | Final value |
+|---|---|
+| Production `applicationId` | `com.aiplacementos.app` |
+| Development `applicationId` | `com.aiplacementos.app.dev` (via `applicationIdSuffix`) |
+| Kotlin `namespace` | `com.aiplacementos.app` |
+| Firebase project | `ai-placement-os` — existing, both Android apps already registered in it |
+| Deep-link scheme | `aiplacementos://presence`, GitHub OAuth callback preserved |
+
+No Firebase project was created and no duplicate Android registration was added. The merged diff
+is **one file — `README.md`, +93/−9** — documentation only: the TALVIORA AI rebrand covers the
+product name, not the package names or the Firebase registrations.
+
+Two records worth keeping straight. The PR **title** still reads *"migrate TALVIORA AI
+application identity"*, which is not what the final change does; it is wrong in the merge commit
+subject and cannot now be edited there. And **the app is not published** — no Play Console
+track, no release, and the upload keystore plus its four signing secrets are still unset. Play
+Console is the only authority on whether `com.aiplacementos.app` is reserved, and nobody has
+checked it.
 
 ---
 
