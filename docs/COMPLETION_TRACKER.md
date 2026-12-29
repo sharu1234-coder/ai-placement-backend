@@ -50,7 +50,7 @@ These stop a release regardless of how much else is DONE.
 | RB-1 | **No production environment exists.** No Render account, service, database, bucket or Cron Job. No live request has ever been made. (`docs/PRODUCTION_DEPLOYMENT.md`) | **BLOCKED** | Owner — needs account creation and a real key |
 | RB-2 | **No job provider is live.** `job_provider` resolves to `"none"`. Adzuna / Careerjet / Jobvetta are all unauthorised. | **BLOCKED** | Owner — paid external services |
 | RB-3 | ~~PostgreSQL behaviour is unverified.~~ **CLEARED 2026-12-28 by CI.** All four M5.3 migrations ran forward, down to base and forward again on **PostgreSQL 17.12**, `alembic check` reported *"No new upgrade operations detected"*, and **1921 passed / 0 failed** against PostgreSQL. The `talviora_test` password is still deliberately not stored and still must not be probed for — CI is the evidence, as designed. | **VERIFIED (CI)** | — |
-| RB-4 | ~~Nothing is pushed.~~ **CLEARED 2026-12-28**, then **re-opened and re-closed 2026-12-29.** All 13 branches were pushed and 13 PRs opened; the owner then merged 12 of them, but every PR targeted its *parent branch* and in both repos the one pointing at a development branch merged **first**, so the work flowed up into parents that had already been merged down and **neither development branch received more than the bottom feature**. Nothing was lost. Integration is now carried by exactly two PRs — backend **#41** (retargeted to `professional-presence-intelligence`, 21 commits) and Android **#34** (`career-strategy-intelligence`, 6 commits) — both green and both **awaiting merge authorisation**. | **CLEARED (pushed, green); MERGE PENDING** | Owner — merge authorisation |
+| RB-4 | ~~Nothing is pushed.~~ **CLEARED 2026-12-28**, then **re-opened and re-closed 2026-12-29.** All 13 branches were pushed and 13 PRs opened; the owner then merged 12 of them, but every PR targeted its *parent branch* and in both repos the one pointing at a development branch merged **first**, so the work flowed up into parents that had already been merged down and **neither development branch received more than the bottom feature**. Nothing was lost. Integration is now carried by exactly two PRs — backend **#41** (retargeted to `professional-presence-intelligence`, 21 commits) and Android **#34** (`career-strategy-intelligence`, 6 commits) — both green. **Both were then merged by the owner** (timestamps below are UTC; they fall on 2026-12-29 in the owner's IST day, which is the date this file uses elsewhere)**:** backend **#41** into `professional-presence-intelligence` as merge commit **`0152869`** (`01528696aa02d81a17f1dc60906967dc797faf8f`) at 20:51:12Z, and Android **#34** into `career-strategy-intelligence` as merge commit **`cdb8f96`** (`cdb8f9679f2f503d3c78dcf1e36f82f78f640bfd`) at 19:48:32Z. Post-merge CI on the development branches themselves is green — see *CI verification — 2026-12-29 (post-merge)* below. **Zero feature commits remain outside either development branch.** | **CLEARED (merged, green)** | — |
 | RB-5 | `warm_speech_models_on_startup` contacts huggingface.co during startup. Unreviewed for a production boot path. | **OPEN** | Engineering |
 
 ---
@@ -98,6 +98,10 @@ development branches received only `feat/m5.3-b1-weight-version-promotion` and
 branches.** No branch was deleted and every commit stayed reachable, so nothing was lost — but
 nothing after the first feature was integrated either, and the individual PRs being green said
 nothing about that. *A green feature branch is not an integrated feature.*
+
+#### Resolved and verified 2026-12-29
+
+Backend #41 was retargeted to `professional-presence-intelligence` and Android #34 opened against `career-strategy-intelligence`; the owner merged both. `git rev-list --no-merges --count <dev>..<feature-head>` now returns **0** in both repositories, and the distinctive commit of every feature branch is an ancestor of its development branch. The merge order was the reverse of the one recommended — Android at 19:48:32Z, backend at 20:51:12Z — which cost nothing because nothing is deployed; the ordering constraint is a *deployment* one and is restated, unspent, under *Next recommended action*.
 
 #### How it was recovered, without rewriting anything
 
@@ -547,6 +551,31 @@ code, which is 1 purely because of those 7. *Gradle stops the task graph on firs
 the first pass never ran the prod flavor or lint at all — `--continue` is what made that
 evidence exist rather than be assumed.*
 
+### CI verification — 2026-12-29 (post-merge), the development branches themselves
+
+The runs above tested the *pull requests*. These are the first runs of the development branches
+as they now stand, and they are the only evidence that integration actually landed rather than
+that two diffs were once green.
+
+| Check | Where | Result |
+|---|---|---|
+| Backend SQLite suite | `52383048066` -> `test` | **6120 passed, 64 skipped, 0 failed** (24m05s) |
+| **PostgreSQL integration + concurrency** | `52383048066` -> `test-postgres` | **1922 passed, 2 skipped, 0 failed** (36m14s) |
+| **Migrations on PostgreSQL** | `52383048066` -> `test-postgres` | forward, down to base, forward again |
+| `alembic check` | `52383048066` -> `test-postgres` | **"No new upgrade operations detected."** |
+| Backend lint + security audit | `52383048066` -> `test` | `ruff`: **All checks passed**; `pip-audit`: **No known vulnerabilities found** |
+| Android unit tests, both flavors | `52372247275` -> `build` | **success** -- `testDevDebugUnitTest`, `testProdDebugUnitTest`, `lintDevDebug`, `compileDevDebugAndroidTestKotlin` and `bundleProdRelease` all executed |
+| **Android instrumentation on an emulator** | `52372247275` -> `instrumentation` | **success** -- `connectedDevDebugAndroidTest` |
+| **The 7 Windows flakes on Linux** | `52372247275` | **zero failures.** Preserved in the code, unweakened. |
+
+Counts are identical to the pre-merge runs, which is what a correct merge of an already-green
+diff should produce. Verified by content as well as by commit count: `_overlapped` is present at
+`app/services/idempotency.py:635` with the corrected predicate at `:732`; `ClaimReadGate` and the
+D-15 regression test are both in `tests/unit/test_business_claim.py`; the boundary test asserts
+on intervals, with the former `longest < delay_ms` line surviving only as a comment explaining
+what replaced it; and all 5 `PlacementPathGenerationWireTest` cases are on the Android
+development branch.
+
 ---
 
 ## Standing constraints
@@ -571,12 +600,17 @@ Not preferences. Violating any of these invalidates the work.
 
 ## Next recommended action
 
-1. ~~Push authorisation.~~ ~~Review and merge the two stacks bottom-up.~~ **Superseded
-   2026-12-29.** The stacks no longer exist to merge bottom-up: 12 of the 13 PRs were merged
-   into feature branches, which integrated almost nothing. What replaces this item is a single
-   decision: **merge backend #41, then Android #34.** Both are green on the integrated diff,
-   both are `MERGEABLE`, and in that order. They are the only two PRs between M5.3 and the
-   development branches, and **neither may be merged without authorisation.**
+1. ~~Push authorisation.~~ ~~Review and merge the two stacks bottom-up.~~ ~~Merge backend
+   #41, then Android #34.~~ **Done and verified 2026-12-29.** Both PRs are merged
+   (`0152869`, `cdb8f96`), post-merge CI on both development branches is green, and no M5.3
+   commit remains outside a development branch. `master` was not touched and still reads
+   `a8c43e3` (backend) / `33403ee` (Android). **One ordering constraint survives this item and
+   is NOT spent:** the app's `PlacementPathGenerationStatusDto` cannot decode the old
+   synchronous `201 PlacementPathRead` body, so whenever a backend is actually deployed it must
+   carry the async `202` contract *before* an app build containing that DTO reaches a device.
+   Merging Android first did not spend it only because nothing is deployed. It is a deployment
+   constraint, not a merge one, and `PlacementPathGenerationWireTest` now fails if the old
+   shape returns.
 2. **Review the `HOST_ALLOWLIST` addition** (`www.atlassian.com`). That module's own rule makes
    adding a publisher a reviewed change, and this one was made by an agent.
 3. **Authorise resource authoring** for Aptitude (9 roles, zero resources — the widest remaining
