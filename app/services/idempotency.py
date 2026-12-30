@@ -93,6 +93,18 @@ def _utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def utcnow() -> datetime.datetime:
+    """The clock this module measures against, for a caller that must stamp an instant this
+    module will later be asked to compare.
+
+    Public for one reason. A route that answers before its work runs has to record when its
+    *request* arrived, and that reading is only comparable to a claim's `completed_at` if it
+    comes from here -- see `run_business_once`'s `started_at`. Naive UTC for the reason
+    `_utcnow` gives: an aware value would not compare against these columns at all.
+    """
+    return _utcnow()
+
+
 def normalise_key(raw: Optional[str]) -> str:
     """Validate a client-supplied key, or mint one.
 
@@ -666,6 +678,7 @@ def run_business_once(
     read_back: "Callable[[Optional[int]], Any]",
     result_kind: str,
     on_settled: str = REPLAY,
+    started_at: Optional[datetime.datetime] = None,
 ) -> Any:
     """Run `perform` for this business resource, or hand back what another request produced.
 
@@ -684,6 +697,15 @@ def run_business_once(
     costs a student a regeneration they asked for, which is visible and complainable, where the
     other way round quietly spends money.
 
+    `started_at` is when the *request* this call serves arrived, and is consulted only under
+    REGENERATE. Left unset it is read here, which is correct exactly while the business layer
+    runs on the request thread and wrong as soon as it does not: a route that answers 202 and
+    defers the generation to a background task reaches this function whenever the scheduler gets
+    round to it, so a request that arrived in the middle of a generation can enter after the
+    winner settled and be misread as a later regeneration -- a second model call for work that
+    was already done. Such a route stamps the arrival itself and passes it, from `utcnow`, so
+    that [_overlapped] compares two readings of one clock.
+
     Commits the claim before `perform` runs and holds no transaction while it waits, so an AI
     call inside `perform` still happens outside any transaction (Phase 19).
     """
@@ -693,8 +715,10 @@ def run_business_once(
     delay = BUSINESS_POLL_FIRST
     #: When this request entered the engine. Half of the overlap test: a claim that settled at or
     #: after this instant was still running when this request arrived, whatever this request
-    #: managed to observe. See [_overlapped].
-    started_at = _utcnow()
+    #: managed to observe. See [_overlapped]. Read here only when the caller did not supply it;
+    #: a caller running off the request thread knows an instant this one can no longer recover.
+    if started_at is None:
+        started_at = _utcnow()
     #: Whether this request ever found the claim in flight. The other half, and still
     #: load-bearing: it is the only thing that proves overlap with a generation that has *not*
     #: settled yet, and it is a fact about this request rather than about the row.

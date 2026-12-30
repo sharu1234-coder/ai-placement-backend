@@ -1,3 +1,4 @@
+import datetime
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -244,7 +245,11 @@ def generate_placement_path(db: Session, profile_id: int, ai_provider: AIProvide
 
 
 def ensure_placement_path(
-    db: Session, profile_id: int, ai_provider: AIProvider
+    db: Session,
+    profile_id: int,
+    ai_provider: AIProvider,
+    *,
+    started_at: Optional[datetime.datetime] = None,
 ) -> PlacementPathRead:
     """Generate this student's placement path, collapsing requests that overlap one generation.
 
@@ -259,7 +264,14 @@ def ensure_placement_path(
     So what the claim collapses is *overlap*, not repetition. Two requests that are in flight at
     the same time are one generation; a request that arrives after the previous one finished is a
     new one and is allowed to supersede. idempotency.REGENERATE is what encodes that, and it
-    decides it from whether this request waited rather than from a clock.
+    decides it by asking whether the settled generation finished at or after the request arrived.
+
+    Which is why `started_at` is a parameter rather than something read here. This function runs
+    inside the route's background task, so the instant it begins is the instant the scheduler
+    chose, not the instant the student pressed the button; under load those differ by enough to
+    turn a concurrent request into an apparent regeneration. The route stamps the arrival and
+    passes it down. Left unset -- as a test calling this directly may -- the old behaviour of
+    reading the clock on entry is unchanged.
 
     The claim is keyed on the profile, which is the whole business identity: a placement path is
     built from the student's resume skills and is tied to no role, goal, job or role family --
@@ -283,6 +295,7 @@ def ensure_placement_path(
         ),
         result_kind="placement_path",
         on_settled=idempotency.REGENERATE,
+        started_at=started_at,
     )
 
 
