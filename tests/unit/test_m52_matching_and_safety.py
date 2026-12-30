@@ -505,8 +505,15 @@ class TestReverificationScriptIsGated:
 
         outcome, detail = reverify_learning_resources._check(_Client(), _StubResource())
 
-        assert outcome == reverify_learning_resources.OUTCOME_UNREACHABLE
+        # M7/D-18 reclassification: 401/403/429 used to share `unreachable` with transport
+        # failures, which made a bot wall indistinguishable from a timeout and left the two
+        # affected catalogue rows invisible as review items. They now have their own outcome.
+        # The guarantee this test exists for is unchanged and pinned harder below: a refused
+        # automated request must never be recorded as a dead link, or recorded at all.
+        assert outcome == reverify_learning_resources.OUTCOME_ACCESS_RESTRICTED
         assert "not a dead link" in detail
+        assert outcome in reverify_learning_resources.MANUAL_REVIEW_OUTCOMES
+        assert outcome not in reverify_learning_resources._OUTCOMES_THAT_WRITE
 
     def test_a_two_hundred_from_the_curated_host_is_alive(self):
         from scripts import reverify_learning_resources
