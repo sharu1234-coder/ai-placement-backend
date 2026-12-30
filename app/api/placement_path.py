@@ -53,6 +53,15 @@ def generate(
     nothing placement-relevant in it, is still a 422 on this request -- deferring those would
     turn a clear "upload a resume first" into a four-minute wait ending in a generic failure.
     """
+    # Stamped first, and deliberately not inside the background task below. The business guard
+    # decides whether this request overlapped a generation already in flight by comparing that
+    # generation's completion against when this request arrived; read inside the task, "when
+    # this request arrived" quietly becomes "when the scheduler got round to it", and a request
+    # that really was concurrent reads as a later one asking for a fresh path -- a second
+    # ~163-second model call for a path that already exists. Measured, not guessed: that is the
+    # race CI found on this endpoint once generation moved off the request thread.
+    request_arrived_at = idempotency.utcnow()
+
     profile = get_or_create_profile(db, current_user)
 
     # Before the claim, deliberately. A request that cannot possibly generate must not take an
@@ -103,7 +112,7 @@ def generate(
         operation=placement_path_service.PLACEMENT_PATH_OPERATION,
         result_kind="placement_path",
         work=lambda session: placement_path_service.ensure_placement_path(
-            session, profile_id, ai_provider
+            session, profile_id, ai_provider, started_at=request_arrived_at
         ).id,
         session_factory=async_operations.background_session_factory(db),
     )

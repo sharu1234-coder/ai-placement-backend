@@ -23,12 +23,21 @@ What makes these tests able to fail. The database is a real file, never conftest
 that fixture uses StaticPool, which hands every session the SAME connection, so two "concurrent"
 requests would share one transaction, each would see the other's uncommitted INSERT, no
 constraint could fire and these tests would pass whatever the code did. Requests go through the
-app in threads, so the sync route really does run twice at once in Starlette's threadpool.
+app in threads, so the route really does run several times at once in Starlette's threadpool.
 
 And what makes the race deterministic rather than hopeful: the provider holds the first
 generation open until the main thread has watched every request take its own request-level claim.
 That is the exact interleaving the defect needs -- every request past the "is another path
 active?" read before any of them has committed one.
+
+One thing that gate does not establish, kept here because believing otherwise cost a CI run.
+Since M5.3 this endpoint answers 202 and generates inside a background task, so a request-level
+claim proves a request *arrived* and says nothing about when that request's task reaches the
+business guard. All five claims can therefore exist while a contender has not yet entered
+`run_business_once` -- which is how a request that really was concurrent came to be read as a
+later regeneration and paid for a second generation. See
+test_a_late_background_task_does_not_become_a_second_generation, which forces that order instead
+of waiting for a loaded machine to produce it.
 
 raise_server_exceptions=False on purpose: a 500 is one of the things this phase removes, so it
 has to be assertable as a status code with its body in the failure message rather than arriving
@@ -59,6 +68,7 @@ from app.models.profile import StudentProfile
 from app.models.resume import Resume
 from app.models.resume_analysis import ResumeAnalysis
 from app.models.user import User
+from app.services import async_operations
 from tests import db_safety
 
 # Supplied by tests/db_safety.py, never read from the environment here: that module
@@ -332,6 +342,24 @@ def await_claims(engine, expected, deadline=GATE_TIMEOUT) -> int:
     raise AssertionError(f"only {seen} of {expected} requests ever claimed")
 
 
+def await_business_settled(engine, deadline=GATE_TIMEOUT):
+    """Block until the server's own business claim records a *finished* generation.
+
+    The companion to await_claims, and the half it cannot cover. await_claims proves requests
+    arrived; this proves one generation is over and settled, which is the instant after which a
+    late background task used to be misread as a new request.
+    """
+    limit = time.monotonic() + deadline
+    while time.monotonic() < limit:
+        settled = [row for row in business_claims(engine) if row.status == "succeeded"]
+        if settled:
+            return settled[0]
+        time.sleep(0.02)
+    raise AssertionError(
+        f"the business claim never settled; saw {business_claims(engine)}"
+    )
+
+
 def describe(responses):
     def body(response):
         is_json = response.headers.get("content-type", "").startswith("application/json")
@@ -419,6 +447,73 @@ def test_ten_concurrent_generations_still_produce_one_path_and_one_generation(
     )
     assert all(r.status_code == 202 for r in responses), describe(responses)
     assert request_claim_results(engine) == {stored_active[0].id}
+
+
+def test_a_late_background_task_does_not_become_a_second_generation(
+    client, engine, sessions, provider, monkeypatch
+):
+    """Five concurrent requests, four of whose background tasks start after the winner settled.
+
+    The gap the request-claim gate cannot reach. Since M5.3 the route answers 202 and generates
+    in a background task, so a contender entering the business guard after the winner's claim had
+    settled used to look like a request that arrived too late to collapse: it took the claim over
+    and paid for a second generation. Exactly one active path survived either way, which is why
+    every row-counting assertion in this file stayed green while the bill doubled -- the model
+    count is the only one that ever saw it.
+
+    The order is forced rather than waited for. Every contender's task is held until the business
+    claim actually records a finished generation, which is the worst case a loaded scheduler can
+    produce and the one CI hit on run 52739726745. The five requests are still provably
+    concurrent: the provider holds the generation open until all five request claims exist, so
+    all five had arrived while it was running, whatever their tasks did afterwards.
+    """
+    headers, profile_id = signup(client, sessions)
+
+    order = threading.Lock()
+    entries = []
+    late_entry_failures = []
+    real_run_deferred = async_operations.run_deferred
+
+    def run_deferred_late(**kwargs):
+        """The first task to arrive runs at once; every later one waits for it to have settled.
+
+        Wraps rather than replaces, and waits *outside* the call it delegates to, so nothing
+        about the guard under test is patched -- only when the task that reaches it begins, which
+        is the one thing a test cannot otherwise choose.
+        """
+        with order:
+            is_winner = not entries
+            entries.append(kwargs["claim_id"])
+        if not is_winner:
+            try:
+                await_business_settled(engine)
+            except AssertionError as exc:
+                # Recorded rather than raised: an exception here would escape into the background
+                # task runner and leave the request's own failure unreadable. The test asserts on
+                # this list, so a gate that never opened still fails loudly.
+                late_entry_failures.append(str(exc))
+        real_run_deferred(**kwargs)
+
+    monkeypatch.setattr(async_operations, "run_deferred", run_deferred_late)
+
+    responses = race(client, engine, provider, headers, 5)
+
+    assert late_entry_failures == [], late_entry_failures
+    assert len(entries) == 5, f"only {len(entries)} of 5 background tasks ran"
+
+    stored_active = active(engine, profile_id)
+    assert (provider.calls, len(stored_active)) == (1, 1), (
+        f"five concurrent requests whose tasks entered after the first generation settled ran "
+        f"the model {provider.calls} time(s) and left {len(stored_active)} active path(s) "
+        f"{[r.id for r in stored_active]}; responses were {describe(responses)}"
+    )
+    assert duplicates(engine) == []
+    assert all(r.status_code == 202 for r in responses), describe(responses)
+    settled = request_claim_results(engine)
+    assert settled == {stored_active[0].id}, (
+        f"every request's claim must settle on the one authoritative path; got {settled}"
+    )
+    assert len(business_claims(engine)) == 1, business_claims(engine)
 
 
 def test_the_read_path_returns_the_authoritative_active_path(
