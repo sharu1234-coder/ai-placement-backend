@@ -55,6 +55,12 @@ HOST_ALLOWLIST: Dict[str, Tuple[str, str]] = {
     "learn.microsoft.com": (TIER_OFFICIAL_DOCS, "Microsoft Learn"),
     "support.microsoft.com": (TIER_OFFICIAL_DOCS, "Microsoft Support"),
     "cloud.google.com": (TIER_OFFICIAL_DOCS, "Google Cloud"),
+    # Google moved its Cloud documentation onto its own host; `cloud.google.com/docs` now answers
+    # 200 and redirects here. Reviewed and added as its own exact entry -- NOT as a pattern -- so
+    # that `classify_redirect` can recognise the move as one publisher reorganising its own site
+    # rather than a hijack. The identical publisher string below is what makes that work; it is
+    # load-bearing, not cosmetic.
+    "docs.cloud.google.com": (TIER_OFFICIAL_DOCS, "Google Cloud"),
     "docs.aws.amazon.com": (TIER_OFFICIAL_DOCS, "AWS"),
     "developer.hashicorp.com": (TIER_OFFICIAL_DOCS, "HashiCorp"),
     "scikit-learn.org": (TIER_OFFICIAL_DOCS, "scikit-learn"),
@@ -205,3 +211,79 @@ def is_official_documentation(host: str) -> bool:
 def allowlisted_hosts() -> Tuple[str, ...]:
     """Every reviewed host, for audit and for the migration's own self-check."""
     return tuple(sorted(HOST_ALLOWLIST))
+
+
+#: Where a fetch actually landed, relative to the host that was curated. Offline and exact: the
+#: caller supplies the final URL it already observed, and nothing here touches the network.
+#:
+#: The distinction these exist to draw is the one that broke in M7: a publisher reorganising its
+#: own documentation onto a sibling host is not the same event as a curated path decaying into a
+#: parked domain, even though both present as "200 from a host that is not the one we curated".
+REDIRECT_SAME_HOST = "same_host"
+REDIRECT_PUBLISHER_MIGRATION = "publisher_migration"
+REDIRECT_CROSS_PUBLISHER = "cross_publisher"
+REDIRECT_OFF_ALLOWLIST = "off_allowlist"
+REDIRECT_UNREADABLE = "unreadable_destination"
+
+
+def classify_redirect(origin_host: str, final_url: str) -> Tuple[str, str]:
+    """Classify where a fetch landed. Returns (disposition, human-readable detail).
+
+    `origin_host` is the reviewed host the resource was curated on; `final_url` is the URL the
+    client ended on after following redirects.
+
+    `origin_host` is named by the row being checked, not by this module, so it is *not* assumed
+    to be reviewed. Every disposition that means "this is fine" requires the final host to be a
+    key in `HOST_ALLOWLIST`, including `same_host`.
+
+    Three properties are deliberate and must not be relaxed:
+
+      * Host comparison is **exact**, never substring or suffix matching. `docs.python.org` and
+        `docs.python.org.evil.test` share a prefix and nothing else; a suffix test would admit
+        `evil-docs.python.org`. Both are rejected here because neither string is a key in
+        `HOST_ALLOWLIST`.
+      * `publisher_migration` requires *both* hosts to be individually reviewed entries that name
+        the *same* publisher. An attacker cannot reach that verdict by controlling a hostname:
+        they would have to get their host added to the allowlist, which is a reviewed code change.
+        So this widens classification without widening trust.
+      * `same_host` is a statement about *movement*, not about trust, so it is gated on
+        membership too. A row whose host has been de-listed since it was seeded must not be able
+        to certify itself by simply not redirecting anywhere.
+    """
+    final_host = host_of(final_url)
+    if not final_host:
+        return REDIRECT_UNREADABLE, f"no host could be read from {final_url!r}"
+
+    if final_host == origin_host:
+        # Not moving is not the same as being trustworthy. Membership is checked even here,
+        # because a row can sit on a host the allowlist no longer vouches for -- a host removed
+        # after review keeps its already-seeded rows, and those rows keep being checked. Deciding
+        # `same_host` before this test would let such a row certify itself purely by staying put,
+        # which is weaker than reporting any unreviewed final host as suspicious.
+        if final_host not in HOST_ALLOWLIST:
+            return (
+                REDIRECT_OFF_ALLOWLIST,
+                f"stayed on {final_host}, which is not a reviewed publisher",
+            )
+        return REDIRECT_SAME_HOST, f"stayed on {final_host}"
+
+    if final_host not in HOST_ALLOWLIST:
+        return (
+            REDIRECT_OFF_ALLOWLIST,
+            f"left {origin_host} for {final_host}, which is not a reviewed publisher",
+        )
+
+    # Both hosts are reviewed entries from here on.
+    origin_publisher = HOST_ALLOWLIST.get(origin_host, (None, None))[1]
+    final_publisher = HOST_ALLOWLIST[final_host][1]
+    if origin_publisher is not None and origin_publisher == final_publisher:
+        return (
+            REDIRECT_PUBLISHER_MIGRATION,
+            f"{final_publisher} moved this page from {origin_host} to {final_host}",
+        )
+
+    return (
+        REDIRECT_CROSS_PUBLISHER,
+        f"left {origin_host} for {final_host}: reviewed, but published by "
+        f"{final_publisher!r} rather than {origin_publisher!r}",
+    )
